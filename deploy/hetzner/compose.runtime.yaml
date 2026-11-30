@@ -24,6 +24,7 @@ services:
       <<: *entry-policy
       PORT: "8000"
       MARKET_LENS_AUTH_MODE: open
+      MARKET_LENS_DB_PATH: /app/data/setups.sqlite
       MARKET_LENS_RENDER_SHADOW_MONITOR_ENABLED: "false"
       MARKET_LENS_DASHBOARD_SNAPSHOT_SYNC_ENABLED: "false"
       MARKET_LENS_RESULTS_SYNC_ENABLED: "false"
@@ -35,9 +36,10 @@ services:
       - /home/trader/market-lens-runtime/agent_tracker:/app/agent_tracker:ro
       - /home/trader/market-lens-runtime/agent_results:/app/agent_results:ro
       - /home/trader/market-lens-runtime-state:/app/runtime:ro
+      # Persistent setup history; never place this database in a size-limited tmpfs.
+      - /home/trader/market-lens-runtime-state/web-data:/app/data:rw
     read_only: true
     tmpfs:
-      - /app/data:size=64m
       - /app/charts:size=64m
       - /app/.yfinance-cache:size=64m
       - /tmp:size=64m
