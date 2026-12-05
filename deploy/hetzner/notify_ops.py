@@ -21,7 +21,15 @@ HOST_ENV = Path("/home/trader/.config/market-lens/host.env")
 DEFAULT_ENV = REPO / "deploy/hetzner/runtime.defaults.env"
 ALLOWED_COMPONENTS = {"scanner", "monitor", "maintenance"}
 ALLOWED_EVENTS = {"RUN_FAILED", "MONITOR_DEGRADED", "TRADE_ALERT_DELIVERY_FAILED", "DISK_LOW",
-                  "MAINTENANCE_FAILED", "MAINTENANCE_INEFFECTIVE"}
+                  "MAINTENANCE_FAILED", "MAINTENANCE_INEFFECTIVE",
+                  "SQLITE_BACKUP_STALE", "DISK_RESERVE_FORECAST", "SCAN_PERSISTENCE_STALE", "SCAN_PERSISTENCE_RECOVERED"}
+
+HEALTH_DETAILS = {
+    "SQLITE_BACKUP_STALE": "No recent verified private backup of the setup database. Check the host maintenance journal.",
+    "DISK_RESERVE_FORECAST": "Current disk consumption can reach the execution reserve within seven days. Check disk growth in host maintenance.",
+    "SCAN_PERSISTENCE_STALE": "An expected scan has not completed and persisted within its grace period. Check the scanner journal.",
+    "SCAN_PERSISTENCE_RECOVERED": "A scheduled scan completed and persisted after the scan incident.",
+}
 
 
 def env_value(name: str) -> str:
@@ -73,7 +81,7 @@ def send_runtime_alert(
         except (ValueError, KeyError, TypeError):
             pass
 
-        detail = (
+        detail = HEALTH_DETAILS.get(event) or (
             "Build-cache maintenance needs review. Check the host service journal and free disk space."
             if component == "maintenance" else
             "Paper portfolio execution needs review. Check the host service journal "

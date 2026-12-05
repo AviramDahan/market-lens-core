@@ -1,0 +1,53 @@
+from datetime import datetime, timedelta, timezone
+import shutil
+import sqlite3
+
+from deploy.hetzner import operational_guards as ops
+from test_cold_backups import Store
+
+
+def test_daily_private_backup_restore_and_no_repeat(tmp_path, monkeypatch):
+    db = tmp_path / "web-data" / "setups.sqlite"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE saved_setups (id INTEGER)")
+        conn.execute("INSERT INTO saved_setups VALUES (1)")
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda _: usage._replace(free=20 * ops.GIB))
+    store = Store()
+    alerts = []
+    alert = lambda *args: alerts.append(args) or "sent"
+    now = datetime(2026, 12, 5, 19, tzinfo=timezone.utc)
+    first = ops.inspect_operations(state=tmp_path, now=now, store=store, alert=alert)
+    second = ops.inspect_operations(state=tmp_path, now=now + timedelta(minutes=30), store=store, alert=alert)
+    assert first["sqlite_backup_verified_at"] == second["sqlite_backup_verified_at"] == now.isoformat()
+    record = ops.read(tmp_path / "maintenance/operational-guards/last.json", {})
+    assert record["setup_backup"]["table_counts"]["saved_setups"] == 1
+    assert record["setup_backup"]["receipt"]["remote_verified"]
+
+
+def test_schedule_weekend_and_grace():
+    saturday = datetime(2026, 12, 5, 22, tzinfo=timezone.utc)
+    assert ops.scan_health(saturday, {}) is False
+    slots = {"2026-12-05_11:00": {"status": "COMPLETE", "scheduled_at": "2026-12-05T16:00:00+00:00"}}
+    assert ops.scan_health(saturday, slots) is True
+    assert ops.scan_health(saturday + timedelta(hours=20), slots) is None
+
+
+def test_incident_retries_then_recovers_once():
+    calls = []
+    results = iter(["failed", "sent", "sent"])
+    def alert(*args):
+        calls.append(args)
+        return next(results)
+    state = {}
+    for healthy in (False, False, False, None, True, True):
+        ops.incident(state, "scan", healthy, "fault", "recovered", alert=alert)
+    assert [event for _, event in calls] == ["fault", "fault", "recovered"]
+
+
+def test_disk_forecast():
+    now = datetime(2026, 12, 5, 22, tzinfo=timezone.utc)
+    samples = [{"at": (now-timedelta(days=2)).isoformat(), "free": 17*ops.GIB}]
+    assert ops.disk_forecast(samples, now, 15*ops.GIB) == 3
+    assert ops.disk_forecast(samples, now, 18*ops.GIB) is None

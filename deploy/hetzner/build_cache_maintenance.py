@@ -180,6 +180,10 @@ def main() -> int:
             print("Build-cache maintenance already running")
             return 0
         try:
+            if env_value("MARKET_LENS_OPERATIONAL_GUARDS_ENABLED").lower() == "true":
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+                from deploy.hetzner.operational_guards import inspect_operations
+                print(json.dumps(inspect_operations(), sort_keys=True), flush=True)
             result = maintenance_once()
         except Exception as exc:
             record_result({"checked_at": datetime.now(timezone.utc).isoformat(),
