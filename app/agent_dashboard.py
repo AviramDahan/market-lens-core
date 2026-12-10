@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.execution import sell_fill
+from app.decision_history import open_decision, resolve_decision
 
 import hashlib
 import json
@@ -1711,7 +1712,8 @@ def read_decision_setup_rows(path: Path | None) -> list[dict[str, Any]]:
 
     rows = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with open_decision(path) as stream:
+            lines = stream.readlines()
     except OSError:
         return []
     for line in lines:
@@ -2668,6 +2670,8 @@ def resolve_record_file(value: Any, directory: Path, suffix: str) -> Path | None
     if path.exists() and path.suffix.lower() == suffix:
         return path
     candidate = directory / path.name
+    if suffix == ".jsonl" and candidate.suffix.lower() == suffix:
+        return resolve_decision(candidate)
     if candidate.exists() and candidate.suffix.lower() == suffix:
         return candidate
     return None

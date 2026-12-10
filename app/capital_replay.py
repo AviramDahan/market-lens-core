@@ -496,8 +496,10 @@ def analyze_capital_blocked_candidates(decision_dir: Path) -> dict[str, Any]:
     malformed = 0
     candidates: dict[tuple[str, str, str], dict[str, Any]] = {}
     daily_prices: dict[str, dict[str, tuple[datetime, float]]] = defaultdict(dict)
-    for path in sorted(decision_dir.glob("*.jsonl")):
-        with path.open("r", encoding="utf-8") as handle:
+    from app.decision_history import decision_files, open_decision
+
+    for path in decision_files(decision_dir).values():
+        with open_decision(path) as handle:
             for line in handle:
                 try:
                     record = json.loads(line)
