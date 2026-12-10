@@ -46,8 +46,10 @@ def exchange_session_identity(record: dict[str, Any]) -> tuple[str, str]:
 def load_decision_records(decision_dir: Path) -> tuple[list[dict[str, Any]], int]:
     records: list[dict[str, Any]] = []
     malformed = 0
-    for path in sorted(decision_dir.glob("*.jsonl")):
-        with path.open("r", encoding="utf-8") as handle:
+    from app.decision_history import decision_files, open_decision
+
+    for path in decision_files(decision_dir).values():
+        with open_decision(path) as handle:
             for line in handle:
                 try:
                     item = json.loads(line)

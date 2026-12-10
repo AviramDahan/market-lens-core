@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from app.decision_history import ResultStaticFiles
 
 from app.agent_dashboard import (
     TRACKER_NAME,
@@ -108,7 +109,7 @@ _POSITION_ATTENTION_ALERT_AT: dict[str, float] = {}
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.mount("/charts", StaticFiles(directory=CHART_DIR), name="charts")
-app.mount("/agent-results", StaticFiles(directory=AGENT_RESULTS_DIR), name="agent-results")
+app.mount("/agent-results", ResultStaticFiles(directory=AGENT_RESULTS_DIR), name="agent-results")
 
 
 @app.get("/", include_in_schema=False)

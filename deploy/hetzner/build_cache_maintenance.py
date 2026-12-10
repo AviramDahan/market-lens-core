@@ -42,10 +42,17 @@ def parse_size(value: str) -> int:
 
 
 def cache_bytes() -> int:
-    result = subprocess.run(
-        ["docker", "system", "df", "--format", "{{json .}}"],
-        check=True, capture_output=True, text=True, timeout=45,
-    )
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["docker", "system", "df", "--format", "{{json .}}"],
+                check=True, capture_output=True, text=True, timeout=60,
+            )
+            break
+        except subprocess.TimeoutExpired:
+            print(f"Docker disk inventory timed out (attempt {attempt + 1}/2)", file=sys.stderr, flush=True)
+            if attempt:
+                raise
     for line in result.stdout.splitlines():
         row = json.loads(line)
         if row.get("Type") == "Build Cache":
@@ -186,8 +193,13 @@ def main() -> int:
                 print(json.dumps(inspect_operations(), sort_keys=True), flush=True)
             result = maintenance_once()
         except Exception as exc:
-            record_result({"checked_at": datetime.now(timezone.utc).isoformat(),
-                           "status": "failed", "error_type": type(exc).__name__})
+            failure = {"checked_at": datetime.now(timezone.utc).isoformat(),
+                       "status": "failed", "error_type": type(exc).__name__}
+            if isinstance(exc, subprocess.TimeoutExpired):
+                # Do not dump command arguments: some callers can carry private paths.
+                failure["command"] = " ".join(exc.cmd[:3]) if isinstance(exc.cmd, (list, tuple)) else "unknown"
+                print(f"Maintenance timeout: {failure['command']} after {exc.timeout}s", file=sys.stderr)
+            record_result(failure)
             send_runtime_alert("maintenance", "MAINTENANCE_FAILED")
             print(f"Build-cache maintenance failed: {type(exc).__name__}", file=sys.stderr)
             return 1

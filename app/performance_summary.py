@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import gzip
+from app.decision_history import decision_files
 import math
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -530,7 +531,7 @@ def collect_records(decision_dir: Path, *, period: str, target_date: date,
     for key, name in index.items():
         if key.startswith("market_lens_agent_") and key.endswith(".jsonl") and key not in archived:
             raise ValueError(f"Missing indexed decision archive for {key}")
-    archived.update({path.name: path for path in decision_dir.glob("market_lens_agent_*.jsonl")})
+    archived.update(decision_files(decision_dir, "market_lens_agent_*.jsonl"))
     for name, path in sorted(archived.items()):
         try:
             file_date = datetime.strptime(name.removeprefix("market_lens_agent_")[:8], "%Y%m%d").date()
