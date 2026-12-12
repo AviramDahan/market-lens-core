@@ -204,8 +204,15 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
     positions = dashboard.get("open_positions") or []
     due = bool(positions) and bool(session_status().get("regular_session_open"))
     heartbeat = load_monitor_status(AGENT_RESULTS_DIR / "position_monitor")
-    checked = int(heartbeat.get("positions_checked") or 0)
-    failed = int(heartbeat.get("positions_failed") or 0)
+    def count(data: dict, key: str, *, default: int | None = 0) -> int | None:
+        value = data.get(key, default)
+        return value if type(value) is int and value >= 0 else None
+
+    raw_checked = count(heartbeat, "positions_checked")
+    raw_failed = count(heartbeat, "positions_failed")
+    raw_event_count = count(heartbeat, "event_count")
+    invalid_counts = None in (raw_checked, raw_failed, raw_event_count)
+    checked, failed, event_count = raw_checked or 0, raw_failed or 0, raw_event_count or 0
     heartbeat_at = parse_timestamp(heartbeat.get("timestamp"))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     age_seconds = max(0, (now - heartbeat_at).total_seconds()) if heartbeat else None
@@ -217,22 +224,29 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
         status = "NOT_OBSERVED"
     elif age_seconds is None or age_seconds > 150:
         status = "STALE"
-    elif heartbeat.get("status") != "MONITOR_OK" or failed:
+    elif heartbeat.get("status") != "MONITOR_OK" or failed or invalid_counts:
         status = "DEGRADED"
     elif checked < len(positions):
         status = "PARTIAL"
     else:
         status = "CURRENT"
 
-    event_count = int(heartbeat.get("event_count") or 0)
-    persistence = "NOT_TRIGGERED"
+    persistence = "PENDING" if raw_event_count is None else "NOT_TRIGGERED"
     if event_count:
         receipt_path = os.getenv("MARKET_LENS_HOST_MONITOR_PERSISTED_PATH", "")
         try:
             receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8")) if receipt_path else {}
         except (OSError, ValueError):
             receipt = {}
-        persistence = "CONFIRMED" if receipt.get("run_id") == heartbeat.get("run_id") else "PENDING"
+        run_id = heartbeat.get("run_id")
+        confirmed = (
+            isinstance(receipt, dict)
+            and isinstance(run_id, str) and bool(run_id.strip())
+            and receipt.get("run_id") == run_id
+            and receipt.get("status") == "PERSISTED_AND_DELIVERED"
+            and count(receipt, "event_count", default=None) == event_count
+        )
+        persistence = "CONFIRMED" if confirmed else "PENDING"
 
     notes = [note for note in health.get("notes") or [] if not str(note).startswith(
         ("Live monitor sensor:", "Active TP/SL sensor:", "Host position monitor:",
@@ -242,7 +256,8 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
         notes.append(f"Host position monitor: {status}; checked {checked}/{len(positions)} open positions.")
     if persistence == "PENDING":
         notes.append("Host position event has no confirmed persistence receipt yet.")
-    health["status"] = "attention" if notes else "ok"
+    if health.get("status", "ok") in {"ok", "attention"}:
+        health["status"] = "attention" if notes else "ok"
     health.update({
         "notes": notes,
         "latest_monitor_at": heartbeat_at.isoformat() if heartbeat else "",

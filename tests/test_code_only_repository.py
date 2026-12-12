@@ -29,3 +29,22 @@ def test_legacy_runtime_workflows_are_fail_closed():
             continue
         payload = yaml.safe_load(path.read_text())
         assert all(job.get('if') == '${{ false }}' for job in payload['jobs'].values()), path.name
+
+
+def test_source_inventory_ci_cannot_be_bypassed_by_path_filter_or_sparse_checkout():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    workflow = root / ".github" / "workflows" / "market-lens-qa.yml"
+    payload = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    triggers = payload["on"]
+    for event in ("pull_request", "push"):
+        options = triggers[event] or {}
+        assert "paths" not in options and "paths-ignore" not in options
+    assert triggers["push"]["branches"] == ["main"]
+    steps = payload["jobs"]["source-qa"]["steps"]
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert "sparse-checkout" not in checkout.get("with", {})
+    guard_index = next(i for i, step in enumerate(steps)
+                       if step.get("run") == "python scripts/check_code_only_repository.py")
+    install_index = next(i for i, step in enumerate(steps) if "pip install" in step.get("run", ""))
+    assert guard_index < install_index

@@ -5,7 +5,7 @@ import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 from app.execution import EXECUTION_VERSION, position_metadata, sell_fill
 from app.data import fetch_intraday_frame
 from app.position_market_data import validated_position_frame
-from app.trading_clock import NY_TZ, session_bounds
+from app.trading_clock import INTERVAL_MINUTES, NY_TZ, session_bounds
 from app.telegram_notifications import (
     build_telegram_dedupe_key,
     dashboard_url_from_env,
@@ -527,7 +527,8 @@ def monitor_position(
                 not regular_session
                 and settings.extended_hours_targets
                 and extended_hours_target_confirmed(
-                    bars, offset, target_2, settings.extended_hours_target_confirmation_bars
+                    bars, offset, target_2, settings.extended_hours_target_confirmation_bars,
+                    interval=settings.interval,
                 )
             )
         )
@@ -537,7 +538,8 @@ def monitor_position(
                 not regular_session
                 and settings.extended_hours_targets
                 and extended_hours_target_confirmed(
-                    bars, offset, target_1, settings.extended_hours_target_confirmation_bars
+                    bars, offset, target_1, settings.extended_hours_target_confirmation_bars,
+                    interval=settings.interval,
                 )
             )
         )
@@ -638,8 +640,14 @@ def extended_hours_target_confirmed(
     offset: int,
     target: float,
     required_bars: int,
+    *,
+    interval: str = "1m",
 ) -> bool:
-    """Reject isolated extended-hours prints by requiring consecutive closes."""
+    """Require closes separated by exactly one configured candle interval."""
+    minutes = INTERVAL_MINUTES.get(interval)
+    if minutes is None or required_bars < 1:
+        return False
+    expected_gap = timedelta(minutes=minutes)
     start = offset - required_bars + 1
     if start < 0:
         return False
@@ -655,7 +663,9 @@ def extended_hours_target_confirmed(
     return all(
         isinstance(left, datetime)
         and isinstance(right, datetime)
-        and 0 < (right - left).total_seconds() <= 5 * 60
+        and left.tzinfo is not None
+        and right.tzinfo is not None
+        and right.astimezone(timezone.utc) - left.astimezone(timezone.utc) == expected_gap
         for left, right in zip(stamps, stamps[1:])
     )
 

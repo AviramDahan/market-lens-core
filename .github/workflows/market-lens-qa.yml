@@ -3,22 +3,8 @@ name: Market Lens Source QA
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - "agent/**"
-      - "app/**"
-      - "tests/**"
-      - "deploy/**"
-      - ".github/workflows/**"
-      - "pyproject.toml"
   push:
     branches: [main]
-    paths:
-      - "agent/**"
-      - "app/**"
-      - "tests/**"
-      - "deploy/**"
-      - ".github/workflows/**"
-      - "pyproject.toml"
 
 permissions:
   contents: read
@@ -35,20 +21,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 1
-          # Source QA never consumes the multi-GB production result history.
-          sparse-checkout: |
-            app
-            agent
-            deploy
-            tests
-            docs
-            scripts
-            .github
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Enforce code-only repository boundary
+        run: python scripts/check_code_only_repository.py
 
       - name: Install project and test dependencies
         run: |
@@ -61,7 +40,7 @@ jobs:
           from pathlib import Path
           import yaml
 
-          for path in sorted(Path(".github/workflows").glob("*.yml")):
+          for path in sorted(path for path in Path(".github/workflows").iterdir() if path.suffix in {".yaml", ".yml"}):
               payload = yaml.safe_load(path.read_text(encoding="utf-8"))
               if not isinstance(payload, dict) or not payload.get("jobs"):
                   raise SystemExit(f"Invalid workflow structure: {path}")
@@ -70,6 +49,3 @@ jobs:
 
       - name: Run regression suite
         run: python -m pytest -q
-
-      - name: Enforce code-only repository boundary
-        run: python scripts/check_code_only_repository.py

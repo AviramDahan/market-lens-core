@@ -7,7 +7,7 @@ import pytest
 from openpyxl import Workbook
 
 from agent.position_monitor import (
-    MonitorSettings, apply_event, build_event, ensure_position_events_sheet,
+    MonitorSettings, apply_event, build_event, ensure_position_events_sheet, extended_hours_target_confirmed,
     monitor_position, position_trade_id, read_last_event_times,
     process_position_window, classify_monitor_results,
 )
@@ -191,6 +191,35 @@ def test_extended_hours_target_executes_but_stop_remains_regular_only(monkeypatc
     assert result.event.action == "TAKE_PROFIT"
     assert result.event.trigger_price == 180.62
     assert "2 consecutive completed extended-hours minute closes" in result.event.note
+
+
+@pytest.mark.parametrize("target_level", [160.0, 182.0])
+def test_extended_hours_missing_bar_does_not_confirm_either_target(monkeypatch, tmp_path, target_level):
+    frame = pd.DataFrame(
+        {"High": [target_level + 1] * 2, "Low": [151.0] * 2, "Close": [target_level] * 2},
+        index=pd.to_datetime(["2026-09-08T12:00:00Z", "2026-09-08T12:05:00Z"]),
+    )
+    monkeypatch.setattr("agent.position_monitor.fetch_intraday_frame", lambda *a, **k: frame)
+    result = monitor_position(position(), settings=settings(tmp_path), since=None, currency_rate=1)
+    assert result.status == "HOLD"
+    assert result.event is None
+
+
+@pytest.mark.parametrize("interval,offsets,required,expected", [
+    ("1m", [0, 1], 2, True),
+    ("1m", [0, 2], 2, False),
+    ("1m", [0, 2, 3], 2, True),
+    ("1m", [0, 2, 3], 3, False),
+    ("5m", [0, 5], 2, True),
+    ("", [0, 1], 2, False),
+])
+def test_extended_hours_confirmation_respects_interval(interval, offsets, required, expected):
+    base = pd.Timestamp("2026-09-08T12:00:00Z")
+    bars = pd.DataFrame({"Close": [182.0] * len(offsets)},
+                        index=[base + pd.Timedelta(minutes=minute) for minute in offsets])
+    assert extended_hours_target_confirmed(
+        bars, len(bars) - 1, 180.62, required, interval=interval
+    ) is expected
 
 
 def test_isolated_extended_hours_target_print_is_ignored(monkeypatch, tmp_path):
