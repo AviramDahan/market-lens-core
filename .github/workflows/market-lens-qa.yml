@@ -40,7 +40,9 @@ jobs:
           from pathlib import Path
           import yaml
 
-          for path in sorted(path for path in Path(".github/workflows").iterdir() if path.suffix in {".yaml", ".yml"}):
+          workflows = {*Path(".github/workflows").glob("*.yml"),
+                       *Path(".github/workflows").glob("*.yaml")}
+          for path in sorted(workflows):
               payload = yaml.safe_load(path.read_text(encoding="utf-8"))
               if not isinstance(payload, dict) or not payload.get("jobs"):
                   raise SystemExit(f"Invalid workflow structure: {path}")
