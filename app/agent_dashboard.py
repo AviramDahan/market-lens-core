@@ -1472,7 +1472,7 @@ def load_monitor_status(position_monitor_dir: Path) -> dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if payload.get("schema_version") != 1 or not payload.get("timestamp"):
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1 or not payload.get("timestamp"):
         return {}
     return payload
 
