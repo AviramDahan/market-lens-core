@@ -31,13 +31,14 @@
             <i data-lucide="search"></i>
             <span>Scanner</span>
           </a>
-          <a id="trackerLink" class="icon-button primary" href="/agent/tracker" title="Download tracker">
+          <a id="trackerLink" class="icon-button primary" style="display:none" title="Download tracker">
             <i data-lucide="download"></i>
             <span>Tracker</span>
           </a>
         </div>
       </header>
 
+      <p id="snapshotMessage" class="empty-state" role="status" hidden></p>
       <nav class="dashboard-nav" aria-label="Dashboard sections">
         <a href="#positionsOverviewPanel"><i data-lucide="briefcase-business"></i><span>Positions</span></a>
         <a href="#setupsSection"><i data-lucide="radar"></i><span>Setups</span></a>
@@ -463,6 +464,6 @@
     </div>
 
     <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
-    <script src="/static/agent.js?v=20261022-runtime-health"></script>
+    <script src="/static/agent.js?v=20261022-runtime-health-history"></script>
   </body>
 </html>

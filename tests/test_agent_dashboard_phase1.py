@@ -10,7 +10,6 @@ from app.agent_dashboard import (
     compute_realized_pnl,
     dashboard_section_payload,
     enrich_latest_run_status,
-    historical_tracker_copy,
     load_run_runtime_metrics,
     read_decision_setup_rows,
     scan_status_counts,
@@ -358,30 +357,6 @@ def test_compact_dashboard_payload_trims_heavy_collections_and_keeps_totals() ->
     assert compact["pagination"]["trades"]["closed_total"] == 7
     assert "trimmed" in compact["latest_run"]["summary_text"].lower()
     assert len(dashboard["latest_run"]["summary_text"]) == 30_000
-
-
-def test_historical_tracker_copy_removes_watchlist_rows_and_keeps_other_sheets(tmp_path) -> None:
-    from openpyxl import Workbook, load_workbook
-
-    tracker = tmp_path / "tracker.xlsx"
-    workbook = Workbook()
-    workbook.active.title = "Dashboard"
-    workbook.create_sheet("Setup Watchlist").append(["large", "row"])
-    workbook.create_sheet("Trade Log").append(["trade"])
-    workbook.create_sheet("Open Positions")
-    workbook.create_sheet("Update Log").append(["update"])
-    workbook.create_sheet("Settings")
-    workbook.create_sheet("Sources")
-    workbook.create_sheet("Agent Control")
-    workbook.create_sheet("Position Events")
-    workbook.save(tracker)
-
-    compact_tracker = historical_tracker_copy(tracker)
-    loaded = load_workbook(compact_tracker, data_only=True, read_only=True)
-
-    assert compact_tracker != tracker
-    assert loaded["Setup Watchlist"]["A1"].value is None
-    assert loaded["Update Log"]["A1"].value == "update"
 
 
 def test_read_decision_setup_rows_recovers_historical_scan(tmp_path) -> None:
