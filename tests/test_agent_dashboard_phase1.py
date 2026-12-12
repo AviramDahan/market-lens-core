@@ -794,3 +794,25 @@ def test_build_position_attention_filters_low_priority_and_sorts() -> None:
     assert [item["ticker"] for item in attention] == ["HIGH", "MED"]
     assert attention[0]["attention"]["level"] == "high"
     assert attention[1]["attention"]["level"] == "medium"
+
+
+def test_scan_evidence_keeps_zero_short_and_legacy_distinct():
+    from copy import deepcopy
+    base = {"run_status": "COMPLETE", "scan_complete": True, "tickers": ["A", "B", "C"]}
+    for fields, received, status, missing, estimated in [
+        ({"scan_coverage": {"requested": 3, "received": 0}}, 0, "FAILED", 3, False),
+        ({"summary_text": "Scan status: completed: 0 results; 3 unavailable"}, 0, "FAILED", 3, False),
+        ({"scan_coverage": {"requested": 3, "received": 2}}, 2, "PARTIAL_OK", 1, False),
+        ({}, 3, "COMPLETE", 0, True),
+    ]:
+        source = {**base, **fields}
+        original = deepcopy(source)
+        run = enrich_latest_run_status(source)
+        assert source == original
+        assert run["run_status"] == status
+        assert run["scan_complete"] is (status == "COMPLETE")
+        assert run["scan_coverage"]["received"] == received
+        assert run["scan_coverage"]["missing"] == missing
+        assert run["scan_coverage"]["estimated"] is estimated
+        assert run["missing_tickers"] == []
+        assert enrich_latest_run_status(run)["scan_coverage"] == run["scan_coverage"]

@@ -27,7 +27,7 @@ def build_scan_coverage(
     return {
         "requested": requested_count,
         "received": received_count,
-        "missing": len(missing),
+        "missing": max(len(missing), requested_count - received_count),
         "missing_tickers": missing,
         "coverage_pct": coverage_pct,
     }
@@ -56,7 +56,7 @@ def normalize_run_status(
     *,
     scan_complete: bool | None = None,
     scan_status: str = "",
-    received: int = 0,
+    received: int | None = None,
     requested: int = 0,
     missing_tickers: Iterable[str] | None = None,
 ) -> str:
@@ -67,11 +67,13 @@ def normalize_run_status(
         return AUTH_FAILED
     if raw in {FAILED, "RUN_FAILED"} or status_text == "failed":
         return FAILED
-    if status_text.startswith("completed:") and int(received or 0) == 0:
+    if (received is not None or status_text.startswith("completed:")) and int(received or 0) <= 0:
         return FAILED
 
     missing = list(missing_tickers or [])
-    is_partial = scan_complete is False or bool(missing) or "unavailable" in status_text or raw in {PARTIAL_OK, "ISSUES"}
+    is_partial = (scan_complete is False or bool(missing) or "unavailable" in status_text
+                  or raw in {PARTIAL_OK, "ISSUES"}
+                  or (received is not None and received < int(requested or 0)))
     has_results = int(received or 0) > 0
     scan_succeeded = (
         status_text.startswith("completed:")

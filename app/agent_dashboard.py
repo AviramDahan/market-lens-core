@@ -115,17 +115,12 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         if latest_scan_summary_path
         else latest_summary
     )
-    latest_runtime = load_run_runtime_metrics(runtime_dir, str(latest_scan_update.get("run_id") or ""))
+    scan_run_id = str(latest_scan_update.get("run_id") or "")
+    latest_runtime = {} if selected_date and not scan_run_id else load_run_runtime_metrics(runtime_dir, scan_run_id)
     scan_status = str(latest_runtime.get("scan_status") or summary_value(latest_scan_summary, "Scan status"))
     raw_run_status = str(latest_runtime.get("run_status") or summary_value(latest_scan_summary, "Run status"))
     scan_metadata_source = "runtime" if latest_runtime else ("summary" if scan_status or raw_run_status else "update_log_fallback")
-    received_count, unavailable_count = scan_status_counts(scan_status)
-    received_count = to_int(latest_runtime.get("result_cards_read"), received_count)
     update_tickers = latest_scan_update.get("tickers") if isinstance(latest_scan_update.get("tickers"), list) else []
-    if not received_count and update_tickers:
-        received_count = len(update_tickers)
-        scan_status = scan_status or f"completed: {received_count} results"
-        raw_run_status = raw_run_status or "OK"
     missing_tickers = [
         str(ticker).strip().upper()
         for ticker in latest_runtime.get("missing_tickers", [])
@@ -136,16 +131,14 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         if isinstance(latest_runtime.get("ticker_recovery"), dict)
         else {}
     )
-    requested_count = to_int(
-        latest_runtime.get("tickers_requested"),
-        received_count + max(unavailable_count, len(missing_tickers)),
+    received_count, requested_count, unavailable_count, estimated = _scan_counts(
+        latest_runtime, scan_status, update_tickers, missing_tickers,
     )
-    raw_scan_complete = latest_runtime.get("scan_complete")
-    scan_complete = (
-        bool(raw_scan_complete)
-        if isinstance(raw_scan_complete, bool)
-        else not (missing_tickers or unavailable_count)
-    )
+    if estimated and received_count:
+        scan_status = f"completed: {received_count} results"
+        raw_run_status = raw_run_status or "OK"
+    scan_complete = (received_count > 0 and received_count >= requested_count and unavailable_count == 0
+                     and latest_runtime.get("scan_complete") is not False)
     scan_coverage = build_scan_coverage(
         requested=requested_count,
         received=received_count,
@@ -154,7 +147,7 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
     if unavailable_count > scan_coverage["missing"]:
         scan_coverage["missing"] = unavailable_count
     scan_coverage["source"] = scan_metadata_source
-    scan_coverage["estimated"] = scan_metadata_source == "update_log_fallback"
+    scan_coverage["estimated"] = estimated
     canonical_run_status = normalize_run_status(
         raw_run_status,
         scan_complete=scan_complete,
@@ -484,29 +477,50 @@ def scan_status_counts(scan_status: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2) or 0)
 
 
+def _scan_counts(record: dict, status: str, tickers: list, missing: list) -> tuple[int, int, int, bool]:
+    coverage = record.get("scan_coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    parsed, unavailable = scan_status_counts(status)
+
+    def count(value, default=0):
+        if isinstance(value, bool):
+            return default
+        try:
+            return max(0, to_int(value, default))
+        except OverflowError:
+            return default
+
+    estimated = False
+    if "result_cards_read" in record or "received" in coverage:
+        received = count(record.get("result_cards_read", coverage.get("received")))
+    elif status.strip():
+        received = parsed
+    else:
+        received, estimated = len(tickers), bool(tickers)
+    unavailable = max(unavailable, count(coverage.get("missing")), len(set(missing)))
+    requested = count(record.get("tickers_requested", coverage.get("requested")), received + unavailable)
+    return received, requested, unavailable, estimated
+
+
 def enrich_latest_run_status(latest_run: dict[str, Any]) -> dict[str, Any]:
     """Backfill canonical scan status on snapshots written by older agents."""
     enriched = dict(latest_run or {})
     summary_text = str(enriched.get("summary_text") or "")
     scan_status = str(enriched.get("scan_status") or summary_value(summary_text, "Scan status"))
     raw_run_status = str(enriched.get("run_status") or summary_value(summary_text, "Run status"))
-    received, unavailable = scan_status_counts(scan_status)
-    if not received:
-        tickers = enriched.get("tickers") if isinstance(enriched.get("tickers"), list) else []
-        received = len(tickers)
-        if received and not scan_status:
-            scan_status = f"completed: {received} results"
-            raw_run_status = raw_run_status or "OK"
-    missing_tickers = (
-        [str(ticker).strip().upper() for ticker in enriched.get("missing_tickers", []) if str(ticker).strip()]
-        if isinstance(enriched.get("missing_tickers"), list)
-        else []
-    )
+    tickers = enriched.get("tickers") if isinstance(enriched.get("tickers"), list) else []
+    if str(enriched.get("run_id") or "").lower().startswith("monitor"):
+        tickers = []
     existing_coverage = enriched.get("scan_coverage") if isinstance(enriched.get("scan_coverage"), dict) else {}
-    requested = to_int(existing_coverage.get("requested"), received + max(unavailable, len(missing_tickers)))
-    received = to_int(existing_coverage.get("received"), received)
-    raw_complete = enriched.get("scan_complete")
-    scan_complete = bool(raw_complete) if isinstance(raw_complete, bool) else not (unavailable or missing_tickers)
+    missing_values = enriched.get("missing_tickers", existing_coverage.get("missing_tickers"))
+    missing_tickers = ([str(ticker).strip().upper() for ticker in missing_values if str(ticker).strip()]
+                       if isinstance(missing_values, list) else [])
+    received, requested, unavailable, estimated = _scan_counts(enriched, scan_status, tickers, missing_tickers)
+    if estimated and received:
+        scan_status = f"completed: {received} results"
+        raw_run_status = raw_run_status or "OK"
+    scan_complete = (received > 0 and received >= requested and unavailable == 0
+                     and enriched.get("scan_complete") is not False)
     coverage = build_scan_coverage(
         requested=requested,
         received=received,
@@ -516,7 +530,7 @@ def enrich_latest_run_status(latest_run: dict[str, Any]) -> dict[str, Any]:
         coverage["missing"] = unavailable
     coverage.update({key: value for key, value in existing_coverage.items() if key not in coverage})
     coverage.setdefault("source", "snapshot_summary")
-    coverage.setdefault("estimated", True)
+    coverage["estimated"] = estimated or coverage.get("estimated") is True
     enriched.update(
         {
             "run_status": normalize_run_status(
