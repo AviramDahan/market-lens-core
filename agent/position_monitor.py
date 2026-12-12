@@ -708,6 +708,11 @@ def apply_event(
             or open_positions.get(event.ticker) is not position
             or not 0 < event.quantity <= int(position.get("quantity") or 0)):
         raise ValueError("Position event does not belong to the current trade; no ledger changes made.")
+    partial = event.action == "TAKE_PARTIAL_PROFIT"
+    if (event.action not in {"TAKE_PARTIAL_PROFIT", "TAKE_PROFIT", "EXIT_STOP"}
+            or (partial and position.get("partial_taken"))
+            or (not partial and event.quantity != int(position.get("quantity") or 0))):
+        raise ValueError("Invalid exit for the current trade; no ledger changes made.")
     append_position_event(wb, timestamp, run_id, position, event)
     append_trade_log_row(wb, timestamp, position, event, currency_rate)
 

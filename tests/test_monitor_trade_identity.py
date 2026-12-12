@@ -334,3 +334,48 @@ def test_costed_window_partial_then_terminal_preserves_fill_metadata(monkeypatch
     exit_meta = json.loads(wb['Trade Log'].cell(3, 20).value)
     assert exit_meta['exit_execution_price'] == expected
     assert exit_meta['execution_model_version'] == EXECUTION_VERSION
+
+
+def _ledger_snapshot(wb, positions):
+    from copy import deepcopy
+    return deepcopy(positions), {sheet.title: tuple(sheet.values) for sheet in wb.worksheets}
+
+
+def _fixture_exit(position, action, quantity):
+    return build_event(position, action=action, triggered_at="2026-09-08T14:11:00Z",
+                       trigger_price=159.44, high=160, low=158, close=159.5,
+                       quantity=quantity, currency_rate=1, note="fixture")
+
+
+@pytest.mark.parametrize("action,quantity", [
+    ("HOLD", 26), ("EXIT_STOP", 25), ("TAKE_PROFIT", 25),
+    ("TAKE_PROFIT", 27), ("TAKE_PARTIAL_PROFIT", 0),
+])
+def test_invalid_exit_does_not_change_either_ledger(action, quantity):
+    wb, p = book(), position()
+    positions = {"CHTR": p}
+    before = _ledger_snapshot(wb, positions)
+    with pytest.raises(ValueError):
+        apply_event(wb, positions, p, _fixture_exit(p, action, quantity),
+                    "2026-09-08T14:12:00Z", "bad", 1)
+    assert _ledger_snapshot(wb, positions) == before and positions["CHTR"] is p
+
+
+@pytest.mark.parametrize("quantity", [1, 5, 26])
+def test_monitor_partial_credits_cash_once(quantity):
+    wb, p = book(), position()
+    p["quantity"] = quantity
+    positions = {"CHTR": p}
+    n = max(1, quantity // 2)
+    event = _fixture_exit(p, "TAKE_PARTIAL_PROFIT", n)
+    apply_event(wb, positions, p, event, "2026-09-08T14:12:00Z", "once", 1)
+    assert wb["Trade Log"].cell(2, 11).value == wb["Position Events"].cell(2, 11).value == event.cash_in
+    if quantity == 1:
+        assert positions == {}
+    else:
+        assert p["quantity"] == quantity - n and p["partial_taken"] and p["stop_loss"] == p["entry_price"]
+    before = _ledger_snapshot(wb, positions)
+    for retry in (event, _fixture_exit(p, event.action, max(1, p["quantity"] // 2))):
+        with pytest.raises(ValueError):
+            apply_event(wb, positions, p, retry, "2026-09-08T14:13:00Z", "retry", 1)
+        assert _ledger_snapshot(wb, positions) == before
