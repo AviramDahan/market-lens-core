@@ -28,6 +28,7 @@ from app.agent_dashboard import (
     enrich_latest_run_status,
     load_monitor_status,
     load_period_summary,
+    parse_selected_date_end,
     parse_timestamp,
     refresh_system_health_ages,
     sanitize_dashboard_media_urls,
@@ -616,6 +617,8 @@ async def get_agent_dashboard(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
 ) -> dict:
+    if date is not None and parse_selected_date_end(date) is None:
+        raise HTTPException(status_code=422, detail="Expected a valid date in YYYY-MM-DD format.")
     version = dashboard_refresh_version() if not date else ""
     dashboard = current_agent_dashboard() if not date else cached_agent_dashboard(date)
     if section:
@@ -649,7 +652,10 @@ async def create_agent_diagnostic_chart(
     diagnostic_key: str = Query(default="WATCH_READY", max_length=40),
     analysis_period: str = Query(default="6mo", pattern="^(3mo|6mo|1y|2y)$"),
     min_rr: float = Query(default=2.0, ge=0.1, le=10),
+    date: str | None = None,
 ) -> dict:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="History only supports saved charts.")
     normalized_ticker = ticker.upper().strip()
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", normalized_ticker):
         raise HTTPException(status_code=400, detail="Invalid ticker.")
@@ -1597,7 +1603,9 @@ def trigger_scan_force_enabled() -> bool:
 
 
 @app.get("/agent/tracker")
-async def get_agent_tracker() -> FileResponse:
+async def get_agent_tracker(date: str | None = None) -> FileResponse:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="No historical workbook is available.")
     sync_agent_results_if_enabled(PROJECT_ROOT)
     tracker_path = AGENT_TRACKER_DIR / TRACKER_NAME
     if not tracker_path.exists():

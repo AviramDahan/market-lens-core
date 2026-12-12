@@ -74,7 +74,7 @@ test('no peers is not required, while missing evidence is unknown', () => {
 });
 function dashboard(version = 'v1', run = 'scan-a') {
   return {
-    status: 'ok', dashboard_refresh_version: version,
+    status: 'ok', dashboard_refresh_version: version, tracker_url: '/agent/tracker',
     latest_run: { run_id: run, latest_scan_run_id: run, run_status: 'COMPLETE' },
     open_positions: [{ ticker: 'TEST', current_price_usd: 100 }], summary: { cash_ils: 9000 },
     system_health: { execution_sensor_status: 'CURRENT', price_sensor_status: 'CURRENT' },
@@ -93,8 +93,14 @@ function harness() {
   class FakeDate extends Date { static now() { return now; } }
   const context = vm.createContext({
     Date: FakeDate, Intl, URLSearchParams, AbortController,
-    document: { hidden: false, addEventListener() {}, getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', dataset: {} });
+    document: { hidden: false, addEventListener() {}, querySelectorAll(selector) {
+      assert.equal(selector, '#snapshotMessage ~ *');
+      return [this.getElementById('positionsOverviewPanel')];
+    }, getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {
+        textContent: '', innerHTML: '', dataset: {}, style: {}, classList: { remove() {} },
+        setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
+      });
       return elements.get(id);
     } },
     window: {
@@ -108,7 +114,8 @@ function harness() {
   vm.runInContext(source, context);
   for (const name of ['renderMetrics', 'renderRiskDashboard', 'renderPositionsOverview',
     'renderPositionAttention', 'renderPositionTimeline', 'renderPositions', 'renderPositionCharts',
-    'detectAndTriggerMonitorEvents', 'updateScheduleIndicators', 'syncDateUrl', 'renderActions', 'renderTrades']) {
+    'detectAndTriggerMonitorEvents', 'updateScheduleIndicators', 'syncDateUrl', 'renderActions', 'renderTrades',
+    'renderDiagnosticModalContent', 'syncDiagnosticFilterControls']) {
     vm.runInContext(`${name} = (...args) => calls.push({name:${JSON.stringify(name)},args});`, context);
   }
   vm.runInContext('renderDashboard = data => { calls.push({name:"renderDashboard",args:[data]}); startLivePrices(state.selectedDate); };', context);
@@ -224,4 +231,54 @@ test('old pagination cannot append records into a newer historical view', async 
   pending.resolve(answer({ status: 'ok', items: [{ ticker: 'OBSOLETE' }], total: 21 }));
   await page;
   assert.equal(h.run('state.trades.some(row => row.ticker === "OBSOLETE")'), false);
+});
+
+test('unavailable and invalid history hide previous results and allow returning to Latest', async () => {
+  const h = harness();
+  h.run('document.getElementById("trackerLink").href="/agent/tracker"; document.getElementById("latestSnapshot").disabled=true');
+  for (const response of [
+    answer({ status: 'history_unavailable', error: 'No saved history' }), { ok: false, status: 422 },
+  ]) {
+    h.context.fetch = async () => response;
+    await h.run('loadDashboard("2026-10-12")');
+    assert.equal(h.run('state.data'), null);
+    assert.equal(h.elements.get('positionsOverviewPanel').style.display, 'none');
+    assert.equal(h.elements.get('latestSnapshot').disabled, false);
+    assert.equal(h.elements.get('trackerLink').href, undefined);
+    assert.match(h.elements.get('snapshotMessage').textContent, /No saved history|422/);
+    h.context.fetch = async () => answer(dashboard());
+    await h.run('loadDashboard("")');
+    assert.equal(h.elements.get('positionsOverviewPanel').style.display, '');
+    assert.equal(h.elements.get('trackerLink').href, '/agent/tracker');
+    assert.equal(h.elements.get('snapshotMessage').hidden, true);
+  }
+});
+
+test('history keeps saved charts but cannot generate live charts or download the current tracker', async () => {
+  const h = harness();
+  const calls = [];
+  h.context.fetch = async url => { calls.push(url); return answer(dashboard('history')); };
+  h.run('document.getElementById("trackerLink").href="/agent/tracker"');
+  assert.match(h.run('renderDiagnosticItems([{ticker:"AAA"}])'), /generate-diagnostic-chart/);
+  await h.run('loadDashboard("2026-10-12")');
+  assert.doesNotMatch(h.run('renderDiagnosticItems([{ticker:"AAA"}])'), /generate-diagnostic-chart/);
+  assert.equal(h.elements.get('trackerLink').href, undefined);
+  assert.match(h.run('renderDiagnosticItems([{ticker:"AAA",chart_url:"saved.png"}])'), /saved.png/);
+  await h.run('generateDiagnosticChart({dataset:{ticker:"AAA"},querySelector:()=>({})})');
+  assert.equal(calls.length, 1);
+});
+
+test('a date change discards in-flight diagnostics and generated charts for the same ticker', async () => {
+  const h = harness();
+  const pending = deferred();
+  h.context.fetch = async url => url.includes('diagnostic') ? pending.promise : answer(dashboard('history'));
+  h.run('state.diagnostic.key="WATCH_READY"');
+  const page = h.run('loadDiagnosticPage(true)');
+  const chart = h.run('generateDiagnosticChart({dataset:{ticker:"AAA"},querySelector:()=>({})})');
+  await h.run('loadDashboard("2026-10-12")');
+  h.run('state.diagnostic.items=[{ticker:"AAA"}]');
+  pending.resolve(answer({ status: 'ok', items: [{ ticker: 'LATER' }], chart_url: 'live.png' }));
+  await Promise.all([page, chart]);
+  assert.equal(h.run('state.diagnostic.items[0].ticker'), 'AAA');
+  assert.equal(h.run('state.diagnostic.items[0].chart_url'), undefined);
 });
