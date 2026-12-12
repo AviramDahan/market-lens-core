@@ -302,7 +302,14 @@ def validate_dashboard(payload: dict[str, Any]) -> str:
     if run_status not in {"COMPLETE", "PARTIAL_OK", "OK", "SUCCESS"}:
         raise SmokeFailure(f"Latest run status is not successful: {run_status or 'missing'}.")
     coverage = latest.get("scan_coverage") if isinstance(latest.get("scan_coverage"), dict) else {}
-    received = int(coverage.get("received") or len(latest.get("tickers") or []))
+    tickers = latest.get("tickers")
+    raw_received = coverage.get("received", len(tickers) if isinstance(tickers, list) else 0)
+    if not (type(raw_received) is int or (
+        isinstance(raw_received, str) and raw_received.isascii()
+        and raw_received.isdecimal() and len(raw_received) <= 10
+    )):
+        raise SmokeFailure("Dashboard reports an invalid result count.")
+    received = int(raw_received)
     if received <= 0:
         raise SmokeFailure("Dashboard reports zero result cards.")
     summary = str(latest.get("summary_text") or "")

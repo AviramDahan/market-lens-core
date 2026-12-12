@@ -11,6 +11,23 @@ SUCCESSFUL_RUN_STATUSES = {COMPLETE, PARTIAL_OK}
 TERMINAL_FAILURE_STATUSES = {FAILED, AUTH_FAILED}
 
 
+def scanner_timestamp(payload: dict[str, Any]) -> str:
+    """Prefer scanner proof; a monitor update cannot establish scanner freshness."""
+    latest = payload.get("latest_run")
+    health = payload.get("system_health")
+    latest = latest if isinstance(latest, dict) else {}
+    health = health if isinstance(health, dict) else {}
+    if "latest_scan_timestamp" in latest or "latest_scan_at" in health:
+        return str(latest.get("latest_scan_timestamp") or health.get("latest_scan_at") or "").strip()
+    run_id = str(latest.get("run_id") or "").strip()
+    scan_id = str(latest.get("latest_scan_run_id") or "").strip()
+    if run_id.lower().startswith("monitor") or (scan_id and scan_id != run_id):
+        return ""
+    snapshot = payload.get("snapshot")
+    fallback = snapshot.get("resolved_timestamp") if isinstance(snapshot, dict) else None
+    return str(latest.get("timestamp") or fallback or "").strip()
+
+
 def build_scan_coverage(
     *,
     requested: int,

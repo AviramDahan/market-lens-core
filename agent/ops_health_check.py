@@ -10,6 +10,7 @@ from datetime import datetime, time, timezone
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from app.run_status import scanner_timestamp
 from app.telegram_notifications import TelegramSettings, send_telegram_message
 
 
@@ -81,7 +82,7 @@ def evaluate(base_url: str, now: datetime, read=fetch) -> list[Check]:
     local = now.astimezone(NY)
     regular = local.weekday() < 5 and time(9, 30) <= local.time() <= time(16, 10)
     if regular and local.time() >= time(10, 15):
-        age = minutes_old(latest.get("timestamp"), now)
+        age = minutes_old(scanner_timestamp(data), now)
         checks.append(Check("Scanner freshness", age is not None and age <= 90, f"age={round(age) if age is not None else 'unknown'}m"))
 
     positions = data.get("open_positions")

@@ -147,7 +147,7 @@ def test_health_telegram_can_be_enabled_explicitly(monkeypatch) -> None:
     assert health_check.health_telegram_enabled() is True
 
 
-def test_timestamp_age_accepts_naive_utc_or_new_york_values(monkeypatch) -> None:
+def test_timestamp_age_uses_utc_for_naive_values(monkeypatch) -> None:
     class FixedDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -156,3 +156,13 @@ def test_timestamp_age_accepts_naive_utc_or_new_york_values(monkeypatch) -> None
     monkeypatch.setattr(health_check, "datetime", FixedDatetime)
 
     assert health_check.timestamp_age_minutes("2026-08-13T21:10:00") == 10
+
+
+def test_monitor_and_ticker_list_cannot_mask_failed_scan():
+    run = dict(run_id="monitor_1", timestamp=datetime.now(health_check.NEW_YORK_TZ).isoformat(),
+               latest_scan_timestamp="2001-01-01T00:00:00Z", tickers=["AAA"],
+               run_status="COMPLETE", scan_coverage={"received": 0, "requested": 1})
+    checks = {c.name: c for c in health_check.check_dashboard_payload({"latest_run": run}, 10, 1)}
+    for name in ("Latest scan freshness", "Latest scan status", "Latest scan breadth", "Fake zero setup guard"):
+        assert not checks[name].ok
+    assert "coverage=0/1" in checks["Latest scan status"].detail

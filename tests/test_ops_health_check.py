@@ -107,3 +107,23 @@ def test_ops_workflow_does_not_dispatch_trading_jobs():
     assert "gh workflow run" not in text
     assert "agent/market_lens_ui_agent.py" not in text
     assert "agent/position_monitor.py" not in text
+
+
+def test_fresh_monitor_does_not_reset_scanner_age():
+    now = datetime(2026, 10, 5, 16, tzinfo=timezone.utc)
+    data = payload(now)
+    run = data["latest_run"]
+    run.update(run_id="monitor_1", latest_scan_timestamp="2026-10-05T13:00:00Z")
+
+    def fresh():
+        checks = ops_health_check.evaluate("https://example.test", now, reader(data))
+        assert next(c for c in checks if c.name == "Position monitor").ok
+        return next(c for c in checks if c.name == "Scanner freshness").ok
+
+    assert not fresh()
+    run["latest_scan_timestamp"] = "not-a-time"
+    assert not fresh()
+    del run["latest_scan_timestamp"]
+    assert not fresh()
+    data["system_health"]["latest_scan_at"] = "2026-10-05T17:58:00+02:00"
+    assert fresh()
