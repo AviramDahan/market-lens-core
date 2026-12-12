@@ -88,6 +88,8 @@ def test_cached_frame_keeps_actual_provider_retrieval_time(monkeypatch):
     second = _fetch_frame("SPY", "1d", "2y")
     assert len(calls) == 1
     assert second.attrs["provider_fetched_at"] == first.attrs["provider_fetched_at"]
+    assert second.attrs["provider_request_started_at"] == first.attrs["provider_request_started_at"]
+    assert datetime.fromisoformat(first.attrs["provider_request_started_at"]) <= datetime.fromisoformat(first.attrs["provider_fetched_at"])
     assert second.attrs["provider"] == "yfinance"
     assert second.index[-1].isoformat() == "2026-09-15T04:00:00+00:00"
 
