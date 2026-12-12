@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from app.trading_clock import NY_TZ, session_bounds
+from app.trading_clock import NY_TZ, observation_horizon, session_bounds
 
 
 REGIME_CACHE_VERSION = 1
@@ -90,7 +90,7 @@ def completed_regime_frame(frame: pd.DataFrame, now: datetime) -> tuple[pd.DataF
     influence the market-regime decision.
     """
     raw_evidence = daily_regime_evidence(frame, now)
-    expected = expected_completed_session(now)
+    expected = expected_completed_session(observation_horizon(frame, now)) if now.tzinfo is not None else None
     if (
         expected is None
         or now.tzinfo is None
