@@ -252,9 +252,151 @@ def _scenario(root: Path):
                 pass
 
 
+def _competing_writers(root: Path):
+    """Cooperating host writers; omit Docker, remote git, prices and notification delivery."""
+    from openpyxl import load_workbook
+    from app.workbook_retention import enforce_tracker_size, save_workbook_atomically
+    from deploy.hetzner import archive_checkpoint as checkpoint, host_archive as archive
+    from deploy.hetzner import local_write_fence as fence, run_runtime as runtime
+
+    repo, state = _make_source(root)
+    (state / "monitor").mkdir()
+    tracker = repo / checkpoint.TRACKER.removeprefix("repo/")
+    revision = (state / "deployed_revision").read_text()
+    store = FakeStore(root / "fake-archive")
+    backend = checkpoint.Checkpoints(repo, state, store=store)
+    checkpoint.require_headroom = fence.require_headroom = runtime.require_headroom = lambda *_: None
+    runtime.REPO, runtime.STATE, runtime.TRACKER = repo, state, tracker
+    runtime.Checkpoints = lambda *_: backend
+    runtime.archive_enabled = lambda: True
+    runtime.output = lambda *_: revision
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected command, alert or delivery")
+
+    def preflight():
+        _assert_locked(state / "writer.lock")
+        fence.recover_local_write(backend, revision)
+        backend.recover()
+
+    runtime.require_live_preflight = preflight
+    runtime.run = runtime.report_runtime_alert = runtime.deliver = forbidden
+    with runtime.writer_lock():
+        baseline = backend.save(revision, bootstrap=True)
+
+    def scanner(command, *, timeout, stage):
+        assert stage is not None
+        if command[-1] == "deploy/hetzner/postprocess.py":
+            return
+        assert command[-1] == "agent/market_lens_ui_agent.py"
+        assert (stage.tracker / tracker.name).read_bytes() == tracker.read_bytes()
+        _write_json(stage.results / "runtime/market_lens_agent_stale.json",
+                    {"run_status": "COMPLETE", "result_cards_read": 1})
+        (root / "staged").touch()
+        _wait_for_file(root / "attempt-promotion")
+
+    def monitor(command, *, timeout):
+        _assert_locked(state / "writer.lock")
+        if command[-1] == "deploy/hetzner/postprocess.py":
+            result = enforce_tracker_size(tracker, rewrite_bytes=1, max_rows=1)
+            assert result["retention"]["rows_removed"] == 1
+            return
+        assert command[-1] == "agent/position_monitor.py"
+        (root / "attempt-promotion").touch()
+        deadline = time.monotonic() + WAIT_SECONDS
+        waiter = state / "coordination/scanner_wait.json"
+        while json.loads(waiter.read_text())["status"] != "WAITING_FOR_WRITER":
+            assert time.monotonic() < deadline, "Scanner never contended for the real lock"
+            time.sleep(0.02)
+        book = load_workbook(tracker)
+        try:
+            assert book["Open Positions"]["B2"].value == 2
+            book["Open Positions"]["B2"] = 1
+            book["Trade Log"].append(["QA_FIXTURE", "TAKE_PARTIAL_PROFIT"])
+            watch = book.create_sheet("Setup Watchlist")
+            for value in ("header", "old", "new"):
+                watch.append([value])
+            save_workbook_atomically(book, tracker)
+        finally:
+            book.close()
+        _write_json(state / "monitor/latest_status.json",
+                    {"run_id": "qa", "status": "MONITOR_OK", "event_count": 1})
+        _write_json(state / "outbox/monitor.json", {
+            "schema_version": 1, "events": [{"position": {"quantity": 2}, "event": {
+                "ticker": "QA_FIXTURE", "action": "TAKE_PARTIAL_PROFIT", "quantity": 1,
+                "triggered_at": "2026-09-04T14:13:00Z", "trigger_price": 110,
+                "high": 111, "low": 108, "close": 109, "cash_in": 110, "note": "qa",
+            }}],
+        })
+
+    child = os.fork()
+    if child == 0:
+        try:
+            runtime.worker = scanner
+            sys.argv = ["run_runtime.py", "scanner"]
+            with pytest.raises(runtime.ScannerSnapshotStale):
+                runtime.main()
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+
+    # Fault only the monitor process, after freezing and before verification.
+    failed = {}
+
+    def fail_upload(generation, name, path):
+        _assert_locked(state / "writer.lock")
+        pending = json.loads((backend.root / "pending.json").read_text())
+        assert pending["generation"] == generation
+        assert backend.receipt()["manifest"] == baseline["manifest"]
+        failed.update(generation=generation, snapshot=tracker.read_bytes())
+        raise OSError("offline publish interruption")
+
+    store.put = fail_upload
+    _wait_for_file(root / "staged")
+    runtime.worker = monitor
+    sys.argv = ["run_runtime.py", "monitor"]
+    with pytest.raises(OSError, match="offline publish interruption"):
+        runtime.main()
+    assert _wait_pid(child) == 0
+    # The queued scanner recovered the frozen generation, then rejected its
+    # private pre-monitor snapshot. Retry must not rerun the event or re-freeze.
+    assert not (backend.root / "pending.json").exists()
+    assert not (backend.root / "local_write.json").exists()
+    assert not (repo / "agent_results/runtime/market_lens_agent_stale.json").exists()
+    assert not (state / "monitor/latest_persisted.json").exists()
+    with runtime.writer_lock(priority=True):
+        preflight()
+        receipt = backend.receipt()
+    assert receipt["manifest"]["generation"] == failed["generation"]
+    assert receipt["proof"]["delivery_state"] == "VERIFIED_PENDING_DELIVERY"
+    destination = root / "disposable-restore"
+    proof = archive.restore(receipt["manifest"], destination, store.get)
+    assert proof["all_hashes_verified"] and proof["workbook_verified"]
+    restored = destination / checkpoint.TRACKER
+    assert restored.read_bytes() == tracker.read_bytes() == failed["snapshot"]
+    assert (destination / "runtime/outbox/monitor.json").read_bytes() == (
+        state / "outbox/monitor.json").read_bytes()
+    book = load_workbook(restored, read_only=True)
+    try:
+        assert book["Open Positions"]["B2"].value == 1
+        assert list(book["Trade Log"].values)[1:] == [("QA_FIXTURE", "TAKE_PARTIAL_PROFIT")]
+        assert list(book["Setup Watchlist"].values) == [("header",), ("new",)]
+    finally:
+        book.close()
+
+
 def test_orphaned_publisher_cannot_replace_newer_verified_cursor(tmp_path):
+    _run_scenario(tmp_path, "--scenario")
+
+
+def test_recovered_monitor_checkpoint_blocks_stale_scanner_promotion(tmp_path):
+    _run_scenario(tmp_path, "--writers")
+
+
+def _run_scenario(tmp_path, role):
     process = subprocess.Popen(
-        [sys.executable, str(THIS_FILE), "--scenario", str(tmp_path)], cwd=ROOT,
+        [sys.executable, str(THIS_FILE), role, str(tmp_path)], cwd=ROOT,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     try:
@@ -280,6 +422,9 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "--scenario":
             _scenario(Path(sys.argv[2]))
+            raise SystemExit(0)
+        if sys.argv[1] == "--writers":
+            _competing_writers(Path(sys.argv[2]))
             raise SystemExit(0)
         if sys.argv[1] == "--publisher-child":
             raise SystemExit(_publisher_child(Path(sys.argv[2]), sys.argv[3:]))

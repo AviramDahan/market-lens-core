@@ -23,20 +23,54 @@ def next_journal_row(ws: Any) -> int:
     return 2
 
 
+class TrackerDurabilityError(OSError):
+    """The replacement is visible but not confirmed durable. Reconcile before retry."""
+
+
 def save_workbook_atomically(workbook: Any, tracker_path: Path) -> None:
-    """Keep the last valid portfolio if workbook serialization fails."""
+    """Publish one file. The caller still owns serialization across writers."""
+    _publish_workbook(workbook, tracker_path)
+
+
+def _publish_workbook(workbook: Any, tracker_path: Path, *, hard_limit: int | None = None) -> int:
+    """Validate and sync a same-directory candidate before changing the visible tracker."""
     temporary_path = tracker_path.with_name(
         f".{tracker_path.stem}.{uuid.uuid4().hex}.tmp.xlsx"
     )
     try:
         workbook.save(temporary_path)
+        size = temporary_path.stat().st_size
+        if hard_limit is not None and size >= hard_limit:
+            raise RuntimeError(
+                f"Tracker remains too large after compaction: {size} bytes "
+                f"(hard limit {hard_limit})."
+            )
         with zipfile.ZipFile(temporary_path) as archive:
-            damaged_member = archive.testzip()
-            if damaged_member is not None:
+            if archive.testzip() is not None:
                 raise RuntimeError("Serialized tracker contains a damaged ZIP member")
+            if not {"[Content_Types].xml", "xl/workbook.xml"}.issubset(archive.namelist()):
+                raise RuntimeError("Serialized tracker lacks workbook metadata")
+        with temporary_path.open("r+b") as candidate:
+            os.fsync(candidate.fileno())
         os.replace(temporary_path, tracker_path)
-    finally:
+    except BaseException:
         temporary_path.unlink(missing_ok=True)
+        raise
+
+    # Linux host: persist the directory entry as well as the file content.
+    # After replace, rolling back or replaying blindly could overwrite newer state.
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            directory = os.open(tracker_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise TrackerDurabilityError(
+                "Tracker replaced but directory sync failed; reconcile before retry"
+            ) from exc
+    return size
 
 
 def compact_setup_watchlist(
@@ -105,7 +139,7 @@ def enforce_tracker_size(
         "rewritten": False,
         "hard_limit": hard_limit,
     }
-    if size_before < rewrite_at:
+    if size_before < min(rewrite_at, hard_limit):
         return result
 
     from openpyxl import load_workbook
@@ -113,19 +147,11 @@ def enforce_tracker_size(
     workbook = load_workbook(tracker_path)
     try:
         result["retention"] = compact_setup_watchlist(workbook, max_rows=max_rows)
-        temporary_path = tracker_path.with_suffix(".compacting.xlsx")
-        workbook.save(temporary_path)
+        size_after = _publish_workbook(workbook, tracker_path, hard_limit=hard_limit)
     finally:
         workbook.close()
 
-    os.replace(temporary_path, tracker_path)
-    size_after = tracker_path.stat().st_size
     result.update({"size_after": size_after, "rewritten": True})
-    if size_after >= hard_limit:
-        raise RuntimeError(
-            f"Tracker remains too large after compaction: {size_after} bytes "
-            f"(hard limit {hard_limit})."
-        )
     return result
 
 
