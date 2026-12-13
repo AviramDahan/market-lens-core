@@ -516,7 +516,9 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
     metadata = '{"trade_id":"qa-1"}'
     wb = Workbook()
     wb.active.title = "Open Positions"
-    for name in ("Settings", "Trade Log", "Update Log", "Setup Watchlist"):
+    # These promotion cases require canonical source evidence. A missing
+    # event sheet is tested separately as a blocked legacy workbook.
+    for name in ("Settings", "Trade Log", "Position Events", "Update Log", "Setup Watchlist"):
         wb.create_sheet(name)
     for sheet in wb:
         sheet.append(["header"])
