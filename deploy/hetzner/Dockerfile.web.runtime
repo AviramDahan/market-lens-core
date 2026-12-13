@@ -1,7 +1,7 @@
 FROM python:3.11-slim AS builder
 WORKDIR /build
 COPY pyproject.toml .
-COPY app/ app/
+COPY app/__init__.py app/__init__.py
 RUN pip install --no-cache-dir -e .
 
 FROM python:3.11-slim

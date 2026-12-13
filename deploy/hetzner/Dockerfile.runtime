@@ -6,9 +6,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml .
-COPY app/ app/
+COPY app/__init__.py app/__init__.py
 RUN pip install --no-cache-dir -e . && python -m playwright install --with-deps chromium
 
+COPY app/ app/
 COPY agent/ agent/
 COPY config.yaml config.yaml
 COPY deploy/hetzner/postprocess.py deploy/hetzner/postprocess.py
