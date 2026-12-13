@@ -14,7 +14,7 @@ from openpyxl import Workbook, load_workbook
 from deploy.hetzner import host_archive as archive
 
 
-REVISION = "ea15617021d21dfc9dc5969167cc2aa371f9f60c"
+REVISION = "0f8ff2ae229d60134379407957eae2be758e49a5"
 TRACKER = "market_lens_agent_portfolio_budget_100k.xlsx"
 ROOT = Path(__file__).resolve().parents[1]
 # Only this test changed after the build pin. Source QA uses a shallow PR checkout, so
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INPUTS = {
     "agent": "df461e2ad56a04786f2ea0d8aa46db550fa85463",
     "app": "940c615eb1b50086150daffa430970ab4f99bc2a",
-    "deploy/hetzner": "cd4e8d5a6860e46fd8635816bcb3ff56f443c970",
+    "deploy/hetzner": "e80a34a6e777807345ae9f2d25dacdd1c10c2a76",
     "config.yaml": "b447c0b017718ebe0af96555d0268dbdc6b1f63e",
     "pyproject.toml": "0d8a0df9a649e7b524621fd2d4aac922d236c629",
 }
@@ -115,6 +115,22 @@ def copy_pinned_inputs(context):
         target.write_bytes(git("cat-file", "blob", sha))
 
 
+def test_worker_origin_is_private_and_matches_smoke():
+    from deploy.hetzner.smoke_worker import HEALTH_URL
+
+    services = yaml.safe_load((ROOT / "deploy/hetzner/compose.runtime.yaml").read_text())["services"]
+    networks = services["web"]["networks"]
+    worker = services["worker"]
+    alias = "market-lens-web.internal"
+    assert networks["default"]["aliases"] == [alias]
+    assert alias not in networks["ingress"]["aliases"]
+    assert set(worker.get("networks", ["default"])) == {"default"}
+    origin = worker["environment"]["MARKET_LENS_URL"]
+    assert origin == f"http://{alias}:8000/"
+    assert HEALTH_URL == origin + "health"
+    assert worker["environment"]["MARKET_LENS_PUBLIC_URL"].startswith("https://")
+
+
 def isolated_compose(context, repo, state, private, database):
     # Reuse only the pinned image definitions, resource limits and read-only
     # settings. Do not inherit live env files, host mounts, ports or ingress.
@@ -138,6 +154,12 @@ def isolated_compose(context, repo, state, private, database):
             "MPLCONFIGDIR": "/tmp/matplotlib", "XDG_CACHE_HOME": "/tmp/.cache",
         }
         services[role] = config
+    # Only the exact private origin is copied, never the ingress or public configuration.
+    aliases = source["services"]["web"]["networks"]["default"]["aliases"]
+    origin = source["services"]["worker"]["environment"]["MARKET_LENS_URL"]
+    assert aliases == ["market-lens-web.internal"] and origin == "http://market-lens-web.internal:8000/"
+    services["web"]["networks"] = {"fixture": {"aliases": aliases}}
+    services["worker"]["environment"]["MARKET_LENS_URL"] = origin
     services["web"]["environment"].update(
         MARKET_LENS_DB_PATH="/app/data/setups.sqlite", MARKET_LENS_AUTH_MODE="open", PORT="8000")
     services["web"]["volumes"] = [
@@ -162,13 +184,14 @@ from importlib.metadata import version
 from urllib.parse import urlsplit
 from playwright.sync_api import Error, sync_playwright
 
-target = "http://web:8000/health"
+target = os.environ["MARKET_LENS_URL"] + "health"
+assert target == "http://market-lens-web.internal:8000/health"
 
 
 def endpoint(url):
     parts = urlsplit(url)
-    if (parts.hostname, parts.port, parts.path) == ("web", 8000, "/health"):
-        return parts.scheme + "://web:8000/health"
+    if (parts.hostname, parts.port, parts.path) == ("market-lens-web.internal", 8000, "/health"):
+        return parts.scheme + "://market-lens-web.internal:8000/health"
     return "other"
 
 
@@ -201,6 +224,7 @@ def request(entry):
 with urllib.request.urlopen(target, timeout=5) as result:
     report("python", url=endpoint(result.geturl()), status=result.status,
            headers=selected(result.headers), revision=json.load(result).get("revision"))
+    assert result.status == 200 and result.geturl() == target
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch(headless=True)
@@ -222,8 +246,10 @@ with sync_playwright() as pw:
         try:
             result = page.goto(target, timeout=15000)
             report("navigation", url=endpoint(page.url), status=result.status if result else None)
+            assert result is not None and result.status == 200 and page.url == target
         except Error as exc:
             report("navigation", url=endpoint(page.url), error=type(exc).__name__)
+            raise
     finally:
         browser.close()
 """
@@ -231,8 +257,8 @@ with sync_playwright() as pw:
 
 def test_pinned_web_and_chromium_worker(tmp_path, capsys):
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_EVENT_NAME") != "pull_request"
-            or os.getenv("GITHUB_BASE_REF") != "dot/compose-smoke-20261213"
-            or os.getenv("GITHUB_HEAD_REF") != "dot/worker-libatomic-20261213"):
+            or os.getenv("GITHUB_BASE_REF") != "dot/worker-libatomic-20261213"
+            or os.getenv("GITHUB_HEAD_REF") != "dot/worker-private-origin-20261213"):
         pytest.skip("Only the designated validation PR runs the container smoke")
     assert os.environ["GITHUB_REPOSITORY"] == "AviramDahan/market-lens-core"
     assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted" and sys.platform == "linux"
@@ -291,6 +317,7 @@ def test_pinned_web_and_chromium_worker(tmp_path, capsys):
                             "python", "-c", HEALTH_TRACE, timeout=55)
             with capsys.disabled():
                 print(trace, flush=True)
+            assert REVISION in trace and "Health trace redirect:" not in trace
         assert "Runtime worker Chromium and web connectivity OK" in output
         body = compose("exec", "-T", "web", "python", "-c",
                        "import urllib.request; print(urllib.request.urlopen("
