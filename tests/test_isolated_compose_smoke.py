@@ -1,4 +1,4 @@
-"""Standalone release proof for #22. No production configuration, network or portfolio."""
+"""Standalone release proof for the corrected worker build. No production configuration, network or portfolio."""
 import json
 import os
 import shutil
@@ -14,15 +14,15 @@ from openpyxl import Workbook, load_workbook
 from deploy.hetzner import host_archive as archive
 
 
-REVISION = "4e67e1c83a28905f37c385777fb1047ab25d69ec"
+REVISION = "ea15617021d21dfc9dc5969167cc2aa371f9f60c"
 TRACKER = "market_lens_agent_portfolio_budget_100k.xlsx"
 ROOT = Path(__file__).resolve().parents[1]
-# The draft adds only this test. Source QA uses a shallow PR checkout, so
+# Only this test changed after the build pin. Source QA uses a shallow PR checkout, so
 # compare the actual Git tree/blob IDs rather than assuming a parent is present.
 INPUTS = {
     "agent": "df461e2ad56a04786f2ea0d8aa46db550fa85463",
     "app": "940c615eb1b50086150daffa430970ab4f99bc2a",
-    "deploy/hetzner": "83ae3d853899d54cb58daa35bf7725d1a6cc6374",
+    "deploy/hetzner": "cd4e8d5a6860e46fd8635816bcb3ff56f443c970",
     "config.yaml": "b447c0b017718ebe0af96555d0268dbdc6b1f63e",
     "pyproject.toml": "0d8a0df9a649e7b524621fd2d4aac922d236c629",
 }
@@ -153,8 +153,8 @@ def isolated_compose(context, repo, state, private, database):
 
 def test_pinned_web_and_chromium_worker(tmp_path, capsys):
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_EVENT_NAME") != "pull_request"
-            or os.getenv("GITHUB_BASE_REF") != "dot/combined-source-validation-20261213"
-            or os.getenv("GITHUB_HEAD_REF") != "dot/compose-smoke-20261213"):
+            or os.getenv("GITHUB_BASE_REF") != "dot/compose-smoke-20261213"
+            or os.getenv("GITHUB_HEAD_REF") != "dot/worker-libatomic-20261213"):
         pytest.skip("Only the designated validation PR runs the container smoke")
     assert os.environ["GITHUB_REPOSITORY"] == "AviramDahan/market-lens-core"
     assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted" and sys.platform == "linux"
