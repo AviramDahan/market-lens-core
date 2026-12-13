@@ -28,7 +28,11 @@ from app.telegram_notifications import (
     send_telegram_message,
     send_telegram_notification,
 )
-from app.workbook_retention import compact_setup_watchlist, save_workbook_atomically
+from app.workbook_retention import (
+    compact_setup_watchlist,
+    next_journal_row as next_row,
+    save_workbook_atomically,
+)
 
 
 DEFAULT_TRACKER = ROOT / "agent_tracker" / "market_lens_agent_portfolio_budget_100k.xlsx"
@@ -1162,13 +1166,6 @@ def ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
-
-
-def next_row(ws: Any) -> int:
-    for row in range(2, ws.max_row + 2):
-        if ws.cell(row, 1).value is None:
-            return row
-    return ws.max_row + 1
 
 
 def portable_path(path: Path) -> str:

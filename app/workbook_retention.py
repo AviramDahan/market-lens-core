@@ -12,6 +12,17 @@ DEFAULT_TRACKER_REWRITE_BYTES = 50_000_000
 DEFAULT_TRACKER_HARD_LIMIT_BYTES = 90_000_000
 
 
+def next_journal_row(ws: Any) -> int:
+    """Append after the last populated row, reserving row 1 for headers."""
+    # A missing timestamp is not a free slot. Skip only trailing rows that
+    # have formatting but no values; zero, False and formulas are data.
+    columns = range(1, ws.max_column + 1)
+    for row in range(ws.max_row, 1, -1):
+        if any(ws.cell(row, col).value is not None for col in columns):
+            return row + 1
+    return 2
+
+
 def save_workbook_atomically(workbook: Any, tracker_path: Path) -> None:
     """Keep the last valid portfolio if workbook serialization fails."""
     temporary_path = tracker_path.with_name(
