@@ -16,7 +16,9 @@ services:
     ports:
       - "127.0.0.1:18082:8000"
     networks:
-      default: {}
+      default:
+        # Use private DNS for the browser origin, separate from the ingress alias.
+        aliases: [market-lens-web.internal]
       ingress:
         aliases:
           - market-lens-runtime-web
@@ -72,7 +74,7 @@ services:
       - /home/trader/.config/market-lens/runtime.env
     environment:
       <<: *entry-policy
-      MARKET_LENS_URL: http://web:8000/
+      MARKET_LENS_URL: http://market-lens-web.internal:8000/
       MARKET_LENS_PUBLIC_URL: https://market-lens.2.28.100.77.sslip.io
       MPLCONFIGDIR: /tmp/matplotlib
       XDG_CACHE_HOME: /tmp/.cache
