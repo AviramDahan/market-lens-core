@@ -27,6 +27,7 @@ from app.agent_dashboard import compute_realized_pnl as dashboard_compute_realiz
 from app.agent_dashboard import compute_cash as dashboard_compute_cash
 from app.agent_dashboard import read_trade_analytics as dashboard_read_trade_analytics
 from app.agent_risk import build_agent_run_context, evaluate_agent_candidate
+from app.holding_guard import UnsafeHoldings, invalid_holding_rows
 from app.trading_clock import session_status
 from app.performance_summary import write_performance_summaries
 from app.policy_evidence import write_policy_manifest
@@ -1246,14 +1247,11 @@ def update_workbook(
     workbook_phase_seconds: dict[str, float] = {}
     phase_started = time.monotonic()
     wb = load_workbook(settings.excel_path)
-    ensure_agent_columns(wb)
-    # This writer also rebuilds the complete sheet. Never feed it a subset.
-    from app.holding_guard import UnsafeHoldings, invalid_holding_rows
-
-    invalid = invalid_holding_rows(list(wb["Open Positions"].iter_rows(min_row=2, values_only=True)))
-    if invalid:
+    try:
+        ensure_agent_columns(wb)
+    except UnsafeHoldings:
         wb.close()
-        raise UnsafeHoldings(invalid, {})
+        raise
     settings_values = read_settings(wb)
     mark_runtime_phase(workbook_phase_seconds, "load_and_schema_seconds", phase_started)
     currency = str(settings_values.get("budget_currency") or "USD").upper()
@@ -2049,6 +2047,11 @@ def ensure_agent_columns(wb: Any) -> None:
         ws = wb[sheet_name]
         for col_idx, header in sheet_headers.items():
             ws.cell(1, col_idx, header)
+    # Validate the physical schema before this writer can use a filtered portfolio.
+    rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
+    invalid = invalid_holding_rows(rows)
+    if invalid:
+        raise UnsafeHoldings(invalid, {})
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:

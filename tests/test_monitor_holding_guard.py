@@ -36,7 +36,13 @@ def tracker(path, symbols):
 
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
-    class Clock(datetime):
+    class ClockType(type):
+        # Pandas returns an ordinary datetime. Keep the real session classifier
+        # intact while controlling just the wall clock in the CLI.
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+    class Clock(datetime, metaclass=ClockType):
         minute_now = 14
 
         @classmethod
