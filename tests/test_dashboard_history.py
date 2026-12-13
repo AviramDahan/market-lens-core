@@ -196,3 +196,109 @@ def test_as_of_cutoff_uses_retained_scan_and_its_gzip_download_across_pages(clie
     for section in ("trades", "actions", "diagnostics"):
         page = client.get("/agent/data", params={"date": "2026-09-08", "section": section}).json()
         assert [item["ticker"] for item in page["items"]] == ["ABC"]
+
+
+@pytest.fixture
+def current_client(client, tmp_path, monkeypatch):
+    results = tmp_path / "agent_results"
+    monkeypatch.setattr(main, "AGENT_RESULTS_DIR", results)
+    monkeypatch.setattr(main, "DASHBOARD_SNAPSHOT_PATH", results / "dashboard_snapshot.json")
+    monkeypatch.setattr(main, "sync_dashboard_snapshot_if_enabled", lambda _: {})
+    monkeypatch.setattr(main, "sync_dashboard_snapshot_assets_if_enabled", lambda *_: {})
+    monkeypatch.setattr(main, "merge_host_monitor_health", lambda _: True)
+    monkeypatch.setattr("app.runtime_health.merge_runtime_health", lambda _: None)
+    monkeypatch.delenv("MARKET_LENS_MONITOR_HEARTBEAT_PATH", raising=False)
+    return client
+
+
+def assert_candidates(client, expected):
+    for compact in (False, True):
+        data = client.get("/agent/data", params={"compact": compact}).json()
+        assert data["status"] == "ok"
+        assert [row["ticker"] for row in data["latest_setups"]] == expected
+        assert [row["ticker"] for row in data["latest_decisions"]] == ([] if compact else expected)
+        assert data["pagination"]["actions"]["total"] == len(expected)
+        run = data["latest_run"]
+        assert run["trade_ready_setups"] == len(expected)
+        if not run["scan_coverage"]["received"]:
+            assert run["valid_setups"] == 0
+        assert run["action_counts"] == ({"WATCH_READY": 1} if expected else {})
+        assert run["market_regime"] == ("NEUTRAL" if expected else "")
+        assert data["risk_dashboard"]["market_regime"] == ("NEUTRAL" if expected else "UNKNOWN")
+        diagnostics = data["decision_diagnostics"]
+        assert diagnostics["watch_ready_count"] == diagnostics["total_results"] == len(expected)
+        assert [row["ticker"] for row in diagnostics["closest_to_entry"]] == expected
+    for section in ("actions", "diagnostics"):
+        page = client.get("/agent/data", params={"section": section}).json()
+        assert [row["ticker"] for row in page["items"]] == expected
+        assert page["total"] == len(expected)
+    return run
+
+
+@pytest.mark.parametrize("received,current_row,expected", [
+    (0, False, []), (0, True, []), (1, False, []), (1, True, ["ABC"]),
+    (None, False, []), (None, True, ["ABC"]),
+])
+def test_current_scan_never_borrows_prior_watchlist_rows(current_client, tmp_path, received, current_row, expected):
+    tracker(tmp_path, [(EARLY, "early", "early.jsonl"), (LATER, "later", ""),
+                       ("2026-09-09T14:30:00", "monitor_later", "")])
+    previous = {"timestamp": EARLY, "ticker": "OLD", "market_regime": "BULL", "final_action": "WATCH_READY"}
+    artifact(tmp_path, "decisions/early.jsonl", previous)
+    if received is not None:
+        artifact(tmp_path, "runtime/market_lens_agent_later.json",
+                 {"run_id": "later", "tickers_requested": 3, "result_cards_read": received})
+    path = tmp_path / "agent_tracker" / dashboard.TRACKER_NAME
+    wb = load_workbook(path)
+    watchlist = wb["Setup Watchlist"]
+    watchlist.append(["header"] * 18)
+    decisions = [previous]
+    if current_row:
+        decisions.append({**previous, "timestamp": LATER, "ticker": "ABC", "market_regime": "NEUTRAL"})
+    for row in decisions:
+        watchlist.append([row["timestamp"], row["ticker"], "Breakout", 0.7, 100, 99, 100, 95, 110, 115,
+                          2, "", "WATCH_READY", "", "", "", "", json.dumps(row)])
+    wb.save(path)
+    wb.close()
+    run = assert_candidates(current_client, expected)
+    assert run["latest_scan_run_id"] == "later" and run["run_id"] == "monitor_later"
+    assert run["decision_jsonl_url"] == ""
+    assert run["scan_coverage"]["estimated"] is (received is None)
+    if received is not None:
+        assert run["scan_coverage"]["received"] == received
+        assert run["run_status"] == ("PARTIAL_OK" if received else "FAILED")
+    historical = current_client.get("/agent/data?date=2026-09-07").json()
+    assert [row["ticker"] for row in historical["latest_setups"]] == ["OLD"]
+
+
+@pytest.mark.parametrize("received,expected", [(0, []), (1, ["ABC"])])
+def test_saved_snapshot_rebuilds_stale_diagnostics_without_changing_file(current_client, tmp_path, received, expected):
+    old = {"run_date": EARLY, "ticker": "OLD", "action": "WATCH_READY", "setup_type": "Breakout",
+           "decision_json": {"timestamp": EARLY, "ticker": "OLD", "market_regime": "BULL"}}
+    new = {**old, "run_date": LATER, "ticker": "ABC",
+           "decision_json": {"timestamp": LATER, "ticker": "ABC", "market_regime": "NEUTRAL"}}
+    saved = {
+        "status": "ok", "summary": {}, "open_positions": [], "recent_trades": [],
+        "latest_run": {"run_id": "monitor_later", "timestamp": "2026-09-09T14:30:00",
+                       "latest_scan_timestamp": LATER, "latest_scan_run_id": "later",
+                       "scan_coverage": {"requested": 3, "received": received}},
+        "latest_setups": [old, new], "latest_decisions": [old["decision_json"]],
+        "decision_diagnostics": dashboard.build_decision_diagnostics([old]),
+        "risk_dashboard": {"market_regime": "BULL"}, "pagination": {"actions": {"total": 2}},
+    }
+    path = artifact(tmp_path, "dashboard_snapshot.json", saved)
+    assert_candidates(current_client, expected)
+    assert json.loads(path.read_text(encoding="utf-8")) == saved
+
+
+@pytest.mark.parametrize("evidence,expected", [
+    ({"scan_coverage": {"requested": 3, "received": 1, "missing_tickers": ["XYZ"]}}, ["ABC"]),
+    ({"scan_coverage": {"requested": 3, "received": 1}}, []),
+    ({"summary_text": "Scan status: completed: 0 results; 3 unavailable"}, []),
+    ({"tickers": ["ABC"]}, ["ABC", "XYZ"]),
+])
+def test_snapshot_count_is_only_a_bound_when_recorded(evidence, expected):
+    rows = [{"ticker": ticker, "run_date": LATER} for ticker in ("ABC", "XYZ")]
+    rows.append({"ticker": "OLD", "run_date": LATER, "decision_json": {"timestamp": EARLY}})
+    saved = {"latest_run": {"timestamp": LATER, **evidence}, "latest_setups": rows}
+    dashboard.scope_snapshot_candidates(saved)
+    assert [row["ticker"] for row in saved["latest_setups"]] == expected

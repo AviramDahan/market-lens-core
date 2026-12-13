@@ -76,11 +76,9 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
             scoped_trades = filter_records_until(read_trades(wb), latest_run_timestamp)
             latest_scan_update = select_latest_scan_update(updates, latest_update)
             latest_monitor_update = select_latest_monitor_update(updates, latest_update)
-            decision_file = (latest_scan_update.get("decision_jsonl") or latest_update.get("decision_jsonl")
-                             or resolve_latest_file(decision_dir, ".jsonl"))
-            setup_rows = read_setup_rows(wb, run_date=latest_scan_update.get("timestamp"))
-            if not setup_rows:
-                setup_rows = read_setup_rows(wb, recent_limit=25)
+            decision_file = latest_scan_update.get("decision_jsonl")
+            scan_stamp = latest_scan_update.get("timestamp")
+            setup_rows = read_setup_rows(wb, run_date=scan_stamp) if scan_stamp else []
             open_positions = read_open_positions(wb)
 
     latest_scan_timestamp = latest_scan_update.get("timestamp")
@@ -114,18 +112,16 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
     latest_summary_path = resolve_record_file(latest_update.get("summary"), summary_dir, ".md")
     if not latest_summary_path:
         latest_summary_path = resolve_record_file(latest_update.get("summary"), position_monitor_dir, ".md")
-    if not selected_date and not latest_summary_path:
-        latest_summary_path = resolve_latest_file(summary_dir, ".md")
     latest_summary = latest_summary_path.read_text(encoding="utf-8") if latest_summary_path else ""
     latest_scan_summary_path = resolve_record_file(latest_scan_update.get("summary"), summary_dir, ".md")
     latest_scan_summary = (
         latest_scan_summary_path.read_text(encoding="utf-8")
         if latest_scan_summary_path
-        else ("" if selected_date else latest_summary)
+        else ""
     )
     scan_run_id = str(latest_scan_update.get("run_id") or "").strip()
-    latest_runtime = {} if selected_date and not scan_run_id else load_run_runtime_metrics(runtime_dir, scan_run_id)
-    if selected_date and latest_runtime.get("run_id", scan_run_id) != scan_run_id:
+    latest_runtime = load_run_runtime_metrics(runtime_dir, scan_run_id) if scan_run_id else {}
+    if latest_runtime.get("run_id", scan_run_id) != scan_run_id:
         latest_runtime = {}
     scan_status = str(latest_runtime.get("scan_status") or summary_value(latest_scan_summary, "Scan status"))
     raw_run_status = str(latest_runtime.get("run_status") or summary_value(latest_scan_summary, "Run status"))
@@ -176,11 +172,10 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         screenshot_source = resolve_latest_file(screenshot_dir, ".png")
     latest_screenshot = resolve_asset_url(screenshot_source)
 
-    latest_setups = [
-        row for row in setup_rows if latest_scan_timestamp and row.get("run_date") == latest_scan_timestamp
-    ]
-    if not latest_setups and not selected_date:
-        latest_setups = setup_rows[-25:]
+    valid_setups = latest_scan_update.get("valid_setups", 0) if received_count else 0
+    latest_setups = setup_rows if selected_date else _current_scan_setups(
+        setup_rows, latest_scan_timestamp, latest_runtime, scan_status, scan_coverage,
+    )
 
     action_counts: dict[str, int] = defaultdict(int)
     for setup in latest_setups:
@@ -245,7 +240,7 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
             "timestamp": latest_update.get("timestamp"),
             "run_id": latest_update.get("run_id"),
             "tickers": latest_update.get("tickers", []),
-            "valid_setups": latest_update.get("valid_setups", 0),
+            "valid_setups": latest_update.get("valid_setups", 0) if selected_date else valid_setups,
             "trade_ready_setups": count_trade_ready(latest_setups),
             "actions_summary": latest_update.get("actions_summary", ""),
             "screenshot_url": latest_screenshot,
@@ -482,6 +477,67 @@ def _scan_counts(record: dict, status: str, tickers: list, missing: list) -> tup
     unavailable = max(unavailable, count(coverage.get("missing")), len(set(missing)))
     requested = count(record.get("tickers_requested", coverage.get("requested")), received + unavailable)
     return received, requested, unavailable, estimated
+
+
+def _current_scan_setups(
+    rows: list[dict[str, Any]], timestamp: Any, record: dict[str, Any], status: str, coverage: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Only the scanner can identify current candidates, never a monitor or file order."""
+    if not timestamp:
+        return []
+    original = record.get("scan_coverage")
+    original = original if isinstance(original, dict) else {}
+    missing = record.get("missing_tickers") or original.get("missing_tickers") or []
+    excluded = {str(t).strip().upper() for t in missing} if isinstance(missing, list) else set()
+    matching = []
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("ticker") or "").upper() in excluded:
+            continue
+        decision = row.get("decision_json") or {}
+        if not isinstance(decision, dict):
+            continue
+        stamp = row.get("run_date") or decision.get("timestamp")
+        if stamp == timestamp and (not decision.get("timestamp") or decision["timestamp"] == timestamp):
+            matching.append(row)
+
+    # An estimate is not a bound. Unknown legacy counts can still have dated rows.
+    recorded = "result_cards_read" in record or "received" in original or bool(status.strip())
+    if recorded and not coverage.get("estimated") and len(matching) > coverage["received"]:
+        # Includes explicit zero. Never guess which of conflicting rows to keep.
+        return []
+    return matching
+
+
+def scope_snapshot_candidates(dashboard: dict[str, Any]) -> None:
+    """Repair the response copy of snapshots written with the old last-25 fallback."""
+    raw = dashboard.get("latest_run") if isinstance(dashboard.get("latest_run"), dict) else {}
+    run = dashboard["latest_run"] = enrich_latest_run_status(raw)
+    stamp = raw.get("latest_scan_timestamp")
+    if "latest_scan_timestamp" not in raw and not is_monitor_update(raw):
+        stamp = raw.get("timestamp")
+    rows = dashboard.get("latest_setups") if isinstance(dashboard.get("latest_setups"), list) else []
+    matching = _current_scan_setups(rows, stamp, raw, run["scan_status"], run["scan_coverage"])
+    if matching and len(matching) == len(rows) and run["scan_complete"]:
+        return
+
+    decisions = [row["decision_json"] for row in matching if row.get("decision_json")]
+    diagnostics = build_decision_diagnostics(matching)
+    dashboard["latest_setups"] = matching
+    dashboard["latest_decisions"] = decisions
+    dashboard["decision_diagnostics"] = diagnostics
+    dashboard.pop("risk_dashboard", None)  # Regenerate capacity from the same decisions.
+    if not isinstance(dashboard.get("pagination"), dict):
+        dashboard["pagination"] = {}
+    dashboard["pagination"]["actions"] = {
+        "total": len(matching), "returned": len(matching), "offset": 0,
+    }
+    run["trade_ready_setups"] = count_trade_ready(matching)
+    run["action_counts"] = diagnostics["action_counts"]
+    run["market_regime"] = decisions[0].get("market_regime", "") if decisions else ""
+    if not matching:
+        run["decision_jsonl_url"] = ""
+        if not run["scan_coverage"]["received"]:
+            run["valid_setups"] = 0
 
 
 def enrich_latest_run_status(latest_run: dict[str, Any]) -> dict[str, Any]:

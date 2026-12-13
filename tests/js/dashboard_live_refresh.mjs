@@ -282,3 +282,30 @@ test('a date change discards in-flight diagnostics and generated charts for the 
   assert.equal(h.run('state.diagnostic.items[0].ticker'), 'AAA');
   assert.equal(h.run('state.diagnostic.items[0].chart_url'), undefined);
 });
+
+test('same scan corrections drop empty or partial action tails and close stale diagnostics', async () => {
+  for (const received of [0, 1]) {
+    const h = harness();
+    const next = dashboard('v2');
+    next.latest_run.run_status = received ? 'PARTIAL_OK' : 'FAILED';
+    next.latest_run.scan_coverage = { received, requested: 20 };
+    next.latest_setups = next.latest_setups.slice(0, received);
+    next.pagination.actions = { total: received, has_more: false };
+    h.run('state.actionsExpanded = true; state.actions.push({ ticker: "OBSOLETE" });');
+    h.context.fetch = async () => answer(next);
+    await h.run('refreshLivePrices()');
+    assert.equal(h.run('state.actions.length'), received);
+    assert.equal(h.run('state.actionTotal'), received);
+    assert.equal(h.run('state.actionHasMore'), false);
+    assert.equal(h.elements.get('diagnosticModal')['aria-hidden'], 'true');
+  }
+});
+
+test('daily counts are not a fallback for latest-scan BUY and WATCH_READY cards', () => {
+  const h = harness();
+  h.run('document.getElementById("diagnosticsGrid").querySelectorAll = () => []');
+  h.run('renderDiagnostics({action_counts:{}, watch_ready_count:0}, {BUY_SIMULATED_count:5, WATCH_READY_count:8}, {})');
+  const cards = h.elements.get('diagnosticsGrid').innerHTML;
+  assert.doesNotMatch(cards, /<strong>[58]<\/strong>/);
+  assert.equal((cards.match(/<strong>0<\/strong>/g) || []).length, 8);
+});

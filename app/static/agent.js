@@ -365,8 +365,15 @@ function resetPagedCollections(data, { preserveView = false, previousRunId = "" 
   const actions = data.latest_setups || [];
   const trades = data.recent_trades || [];
   const scanId = data.latest_run?.latest_scan_run_id || data.latest_run?.run_id;
-  const keepActionTail = preserveView && scanId === previousRunId &&
-    actions.every((row, index) => row.ticker === state.actions[index]?.ticker);
+  const keepActionTail = preserveView && scanId && scanId === previousRunId &&
+    data.latest_run?.run_status === "COMPLETE" && actions.length > 0 &&
+    Number(actionPage.total) === state.actionTotal &&
+    actions.every((row, index) => row.ticker === state.actions[index]?.ticker &&
+      row.run_date === state.actions[index]?.run_date);
+  if (preserveView && !keepActionTail) {
+    closeDiagnosticModal();
+    closeSectionHelpModal();
+  }
   const keepTradeTail = preserveView && Number(tradePage.total) === state.tradeTotal &&
     trades.every((row, index) => row.ticker === state.trades[index]?.ticker &&
       row.timestamp === state.trades[index]?.timestamp && row.action === state.trades[index]?.action);
@@ -1066,8 +1073,8 @@ function renderDiagnostics(diagnostics, dailySummary, weeklySummary) {
   const blockers = diagnostics.blockers || {};
   const actionCounts = diagnostics.action_counts || {};
   const cards = [
-    { key: "BUY", label: "BUY", value: actionCounts.BUY_SIMULATED || dailySummary.BUY_SIMULATED_count || 0, detail: "Actual simulated entries" },
-    { key: "WATCH_READY", label: "WATCH_READY", value: diagnostics.watch_ready_count || dailySummary.WATCH_READY_count || 0, detail: "Closest staged candidates" },
+    { key: "BUY", label: "BUY", value: actionCounts.BUY_SIMULATED ?? 0, detail: "Actual simulated entries" },
+    { key: "WATCH_READY", label: "WATCH_READY", value: diagnostics.watch_ready_count ?? 0, detail: "Closest staged candidates" },
     { key: "MARKET_BLOCKED", label: "Market Blocked", value: blockers["BEAR blocks new buys"] || 0, detail: "BEAR policy disables new entries" },
     { key: "RR_BLOCKED", label: "R/R Blocked", value: blockers["R/R below gate"] || 0, detail: "Failed weighted/net reward" },
     { key: "SCORE_BLOCKED", label: "Score Blocked", value: blockers["Setup score below gate"] || 0, detail: "Below regime threshold" },
