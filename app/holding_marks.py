@@ -1,6 +1,6 @@
 """Inert mark-only persistence for an already loaded, private workbook copy.
 
-No runtime writer calls this module. The caller must supply a validated mark
+Only the offline monitor rehearsal calls this module. Supply a validated mark
 and the physical A:R row seen when requesting it, hold the writer lock, check
 the tracker revision and publish atomically. This is not an exit/entry path.
 """

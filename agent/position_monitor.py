@@ -1203,6 +1203,193 @@ def _journal_shadow(path: Path) -> dict[str, Any]:
         wb.close()
 
 
+def _hold_totals(wb: Any, capital: float) -> tuple[float, float, float, int]:
+    """Count every physical holding, including rows rejected for identity issues."""
+    def amount(value: Any) -> float:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError("Missing or invalid amount")
+        return value
+
+    if not amount(capital):
+        raise ValueError("Missing capital")
+    for row in wb["Trade Log"].iter_rows(min_row=2, values_only=True):
+        if any(v not in (None, "") for v in row):
+            outgoing, incoming = amount(row[9]), amount(row[10])
+            if not ((row[1] == "BUY_SIMULATED" and outgoing > 0 and incoming == 0)
+                    or (row[1] in {"TAKE_PARTIAL_PROFIT", "EXIT_STOP", "TAKE_PROFIT"}
+                        and incoming > 0 and outgoing == 0)):
+                raise ValueError("Unresolved movement")
+    cash = compute_cash(wb, capital)
+    exposure, risk, count = 0.0, 0.0, 0
+    for row in wb["Open Positions"].iter_rows(min_row=2, values_only=True):
+        if all(v in (None, "") for v in row):
+            continue
+        if not row[0] or row[8] != "OPEN" or not amount(row[11]):
+            raise ValueError("Unresolved holding")
+        exposure += row[11]
+        risk += amount(row[12])
+        count += 1
+    if not all(math.isfinite(v) for v in (cash, exposure, risk)):
+        raise ValueError("Unresolved aggregate")
+    return cash, round(exposure, 2), round(risk, 2), count
+
+
+def _rehearse_holds(source: Path, observations: Path) -> dict[str, Any]:
+    """Run the HOLD path only on a disposable copy. There is no promotion path.
+
+    Input: as_of (aware ISO timestamp) and bars (ticker -> arrays of minute
+    timestamp, open, high, low, close). No price provider or notification I/O.
+    """
+    from shutil import copyfile
+    from tempfile import TemporaryDirectory
+
+    import pandas as pd
+
+    from app.holding_marks import HoldingMark, apply_holding_marks
+    from app.journal_evidence import EVENTS, LOG, State
+
+    data = json.loads(observations.read_text(encoding="utf-8"))
+    observed = datetime.fromisoformat(data["as_of"])
+    if observed.tzinfo is None or not isinstance(data["bars"], dict):
+        raise ValueError("Explicit observations required")
+    observed = ensure_utc(observed)
+    timestamp = observed.isoformat()
+    run_id = observed.strftime("shadow_%Y%m%d_%H%M%S")
+
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        copy = root / "shadow.xlsx"
+        copyfile(source, copy)
+        report = _journal_shadow(copy)
+        report["rehearsal"] = {"status": "NOT_SAVED"}
+        if report["missing_journals"] or report["unattributed"]:
+            return report
+
+        settings = MonitorSettings(copy, root, "5d", "1m", True, "")
+        wb = load_workbook(copy, data_only=False)
+        try:
+            config = read_settings(wb)
+            currency = config["budget_currency"]
+            if currency not in {"USD", "ILS"}:
+                raise ValueError("Unverified currency")
+            rate = 1.0 if currency == "USD" else config["usd_ils_rate"]
+            capital = config[f"starting_capital_{currency.lower()}"]
+            if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+                raise ValueError("Unverified currency rate")
+            prior = _hold_totals(wb, capital)
+            previous = None
+            history = []
+            for row in wb["Update Log"].iter_rows(min_row=2, values_only=True):
+                if any(v not in (None, "") for v in row):
+                    recorded = ensure_utc(datetime.fromisoformat(str(row[0])))
+                    history.append(row)
+                    previous = max(previous, recorded) if previous else recorded
+            if previous and previous >= observed:
+                report["rehearsal"]["status"] = "NOT_NEWER"
+                return report
+
+            sheet = wb["Open Positions"]
+            expected = {name: tuple(wb[name].values) for name in ("Open Positions", LOG, EVENTS)}
+            requests, tickers = [], []
+            projections = {}
+            for item in report["rows"]:
+                number = item["row"]
+                row = tuple(cell.value for cell in sheet[number])
+                ticker = str(row[0]).upper()
+                tickers.append(ticker)
+                if item["comparison"] != "AGREE" or ticker not in data["bars"]:
+                    continue
+                try:
+                    frame = pd.DataFrame(data["bars"][ticker],
+                                         columns=["Time", "Open", "High", "Low", "Close"])
+                    frame.index = pd.DatetimeIndex(frame.pop("Time"))
+                    frame = validated_position_frame(frame, interval="1m", now=observed)
+                    if previous and frame.index[-1] + pd.Timedelta(minutes=1) <= previous:
+                        continue
+                    since = next((parse_timestamp(wb[EVENTS].cell(i, 5).value)
+                                  for name, i in item["evidence_rows"] if name == EVENTS), None)
+                    position = dict(
+                        ticker=ticker, entry_date=row[1], entry_price=row[2], quantity=row[4],
+                        stop_loss=row[5], target_1=row[6], target_2=row[7], decision_json=row[17],
+                        partial_taken=item["state"] == State.MATCHED_TP1.value,
+                    )
+                    # The cache is populated for this exact symbol: no provider fallback.
+                    result = monitor_position(position, settings=settings, since=since,
+                                              currency_rate=rate, frame_cache={ticker: frame},
+                                              as_of=observed)
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    continue
+                if result.event:
+                    report["status"] = "REVIEW"
+                    report["rehearsal"]["status"] = "EVENT_REQUIRES_EXECUTOR"
+                    return report
+                if result.status == "HOLD" and not result.error:
+                    try:
+                        refresh_position(position, result.current_price, rate)
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        continue
+                    projected = list(row)
+                    projected[3] = position["current_price"]
+                    projected[9:13] = [position["unrealized_usd"], position["unrealized_ils"],
+                                       position["exposure_ils"], position["risk_ils"]]
+                    projections[number] = (tuple(projected), result)
+                    requests.append(HoldingMark(number, ticker, json.loads(row[17])["trade_id"],
+                                                result.current_price, row))
+
+            outcomes = apply_holding_marks(wb, requests, currency_rate=rate)
+            changed = [r.row for r in outcomes if r.status == "APPLIED"]
+            skipped = len(tickers) - sum(r.status != "SKIPPED" for r in outcomes)
+            if skipped:
+                report["status"] = "REVIEW"
+            if not changed:
+                report["rehearsal"] = {"status": "NO_CHANGE", "skipped": skipped}
+                return report
+            # Compare the scanner-compatible adapter against monitor arithmetic and
+            # the untouched journals, not merely the just-written cells themselves.
+            holdings = list(expected["Open Positions"])
+            for number in changed:
+                holdings[number - 1] = projections[number][0]
+            expected["Open Positions"] = tuple(holdings)
+            accepted = {r.row for r in outcomes if r.status != "SKIPPED"}
+            results = [
+                projections[r["row"]][1] if r["row"] in accepted else
+                MonitorResult(f"ROW_{r['row']}", "DATA_ERROR", 0.0, error="Held unchanged")
+                for r in report["rows"]
+            ]
+            totals = _hold_totals(wb, capital)
+            cash, exposure, risk, count = totals
+            if cash != prior[0] or (risk, count) != prior[2:] or count != len(tickers):
+                raise ValueError("Unexpected change outside marks")
+            summary = write_summary(
+                settings=settings, run_id=run_id, timestamp=timestamp, results=results,
+                cash=cash, exposure=exposure, open_risk=risk, currency=currency,
+            )
+            append_update_log(
+                wb, timestamp=timestamp, run_id=run_id, tickers=tickers, actions=[],
+                cash=cash, exposure=exposure, open_risk=risk, open_positions=count,
+                summary_path=summary,
+            )
+            save_workbook_atomically(wb, copy)
+        finally:
+            wb.close()
+
+        saved = load_workbook(copy, read_only=True, data_only=False)
+        try:
+            if any(tuple(saved[name].values) != rows for name, rows in expected.items()):
+                raise ValueError("Portfolio round trip mismatch")
+            updates = [row for row in saved["Update Log"].iter_rows(min_row=2, values_only=True)
+                       if any(v not in (None, "") for v in row)]
+            if (len(updates) != len(history) + 1 or updates[-1][:2] != (timestamp, run_id)
+                    or any(after[:len(old)] != old for old, after in zip(history, updates))
+                    or updates[-1][5:9] != totals or _hold_totals(saved, capital) != totals):
+                raise ValueError("Aggregate round trip mismatch")
+        finally:
+            saved.close()
+        report["rehearsal"] = {"status": "VERIFIED_COPY", "changed_rows": changed,
+                               "skipped": skipped, "aggregate_check": "MATCH"}
+        return report
+
+
 def cli(argv: list[str]) -> None:
     if not argv:
         main()
@@ -1215,9 +1402,16 @@ def cli(argv: list[str]) -> None:
         "--journal-shadow", type=Path, required=True, metavar="SNAPSHOT.xlsx",
         help="Compare journal evidence with Notes, without running the monitor.",
     )
+    parser.add_argument(
+        "--rehearse-holds", type=Path, metavar="OBSERVATIONS.json",
+        help="Verify offline one-minute HOLD marks on a disposable copy of the snapshot.",
+    )
     args = parser.parse_args(argv)
     try:
-        report = _journal_shadow(args.journal_shadow)
+        if args.rehearse_holds:
+            report = _rehearse_holds(args.journal_shadow, args.rehearse_holds)
+        else:
+            report = _journal_shadow(args.journal_shadow)
     except Exception:
         # Never fall through to the monitor or echo workbook content on failure.
         print(json.dumps({"mode": "JOURNAL_SHADOW", "read_only": True, "status": "UNAVAILABLE"}))
