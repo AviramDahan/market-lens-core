@@ -109,16 +109,22 @@ def test_tp1_cash_and_holdings_survive_reload_retry_and_note_edit(tmp_path, cost
     restarted = openpyxl.load_workbook(BytesIO(edited))
     position = monitor.read_open_positions(restarted)["AAA"]
     cursor = monitor.read_last_event_times(restarted, {"AAA": position})["AAA"]
-    restarted.close()
+    assert position["partial_taken"] and scanner.read_open_positions(restarted)["AAA"]["partial_taken"]
+    before = [tuple(restarted[name].values) for name in (OPEN, LOG, EVENTS, UPDATES)]
     next_minute = START + timedelta(minutes=1)
-    # Characterize the current legacy risk without applying a second event.
+    # Exercise the ordinary monitor window, not just the detached rehearsal.
     settings = monitor.MonitorSettings(tmp_path / "unused", tmp_path, "5d", "1m", True, "")
-    legacy = monitor.monitor_position(
-        position, settings=settings,
-        since=cursor, currency_rate=rate, frame_cache={"AAA": candle(next_minute)},
-        as_of=next_minute + timedelta(minutes=1),
-    )
-    assert legacy.event.action == "TAKE_PARTIAL_PROFIT" and legacy.event.quantity == 1
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "fetch_intraday_frame", lambda *a, **kw: candle(next_minute))
+        results, notifications = monitor.process_position_window(
+            restarted, {"AAA": position}, position, settings=settings, since=cursor,
+            currency_rate=rate, timestamp=(next_minute + timedelta(minutes=1)).isoformat(),
+            run_id="restart",
+        )
+    assert [r.status for r in results] == ["HOLD"] and not notifications
+    assert [tuple(restarted[name].values) for name in (OPEN, LOG, EVENTS, UPDATES)] == before
+    assert monitor._hold_totals(restarted, 1000 * rate) == expected
+    restarted.close()
     guarded = attempt(edited, start=next_minute)
     assert guarded.status == "ALREADY_RECORDED" and guarded.snapshot == edited
 
@@ -184,3 +190,40 @@ def test_failed_copy_discarded_before_clean_retry(monkeypatch, failure):
     retry = attempt(source)
     assert retry.status == "VERIFIED_COPY"
     assert attempt(retry.snapshot).status == "ALREADY_RECORDED"
+
+
+def test_reopened_ticker_has_no_old_partial_or_cursor(tmp_path):
+    saved = attempt(fixture()).snapshot
+    book = openpyxl.load_workbook(BytesIO(saved))
+    next_entry = (START + timedelta(minutes=5)).isoformat()
+    metadata = json.dumps({"trade_id": "lot-b", "position_size": 5})
+    new = ["AAA", next_entry, 100, 100, 5, 95, 110, 120, "OPEN", 0, 0, 500, 25,
+           "new position", None, None, None, metadata]
+    for col, value in enumerate(new, 1):
+        book[OPEN].cell(3, col).value = value
+    book[LOG].append([next_entry, "BUY_SIMULATED", "AAA", 100, None, 5, 1, 500, 0, 500, 0]
+                     + [None] * 8 + [metadata, "lot-b"])
+    book = openpyxl.load_workbook(BytesIO(encode(book)))
+    try:
+        for reader in (monitor, scanner):
+            current = reader.read_open_positions(book)
+            assert not current["AAA"]["partial_taken"]
+            assert "AAA" not in monitor.read_last_event_times(book, current)
+        start = START + timedelta(minutes=6)
+        event = monitor.monitor_position(
+            current["AAA"], settings=monitor.MonitorSettings(tmp_path / "unused", tmp_path, "5d", "1m", False, ""),
+            since=None, currency_rate=1, frame_cache={"AAA": candle(start)},
+            as_of=start + timedelta(minutes=1),
+        ).event
+        assert (event.action, event.quantity, event.trade_id) == ("TAKE_PARTIAL_PROFIT", 2, "lot-b")
+    finally:
+        book.close()
+
+
+def test_missing_event_history_does_not_remove_legacy_protection():
+    book = openpyxl.load_workbook(BytesIO(fixture()))
+    del book[EVENTS]
+    book[OPEN]["N3"] = "Partial fill from an earlier workbook"
+    for reader in (monitor, scanner):
+        assert reader.read_open_positions(book)["AAA"]["partial_taken"]
+    book.close()

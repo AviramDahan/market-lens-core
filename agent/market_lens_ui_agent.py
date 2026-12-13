@@ -2045,9 +2045,12 @@ def ensure_agent_columns(wb: Any) -> None:
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
-    ws = wb["Open Positions"]
+    from app.journal_evidence import confirmed_partial_rows
+
+    rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
+    confirmed = confirmed_partial_rows(wb, rows)
     positions = {}
-    for row in ws.iter_rows(min_row=2, values_only=True):
+    for number, row in enumerate(rows, 2):
         if not row[0]:
             continue
         positions[str(row[0])] = {
@@ -2069,7 +2072,7 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
             "chart_url": str(row[15] or ""),
             "selection_context": str(row[16] or ""),
             "decision_json": str(row[17] or ""),
-            "partial_taken": "partial" in str(row[13] or "").lower(),
+            "partial_taken": number in confirmed or "partial" in str(row[13] or "").lower(),
         }
     return positions
 

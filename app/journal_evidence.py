@@ -260,3 +260,22 @@ def compare_open_rows(
             "comparison": comparison, "evidence_rows": evidence.rows,
         })
     return report
+
+
+def confirmed_partial_rows(workbook: Any, open_rows: Sequence[Row]) -> set[int]:
+    """A one-way replay veto, never permission to sell or invent a cursor.
+
+    Keep historical Notes protection in the readers when the two journals
+    are missing, ambiguous or incomplete. Positive proof belongs to exactly
+    one physical row and the original trade ID, not every use of its ticker.
+    """
+    if not open_rows or LOG not in workbook.sheetnames or EVENTS not in workbook.sheetnames:
+        return set()
+    index = JournalIndex(
+        workbook[LOG].iter_rows(min_row=2, values_only=True),
+        workbook[EVENTS].iter_rows(min_row=2, values_only=True),
+    )
+    return {
+        item["row"] for item in compare_open_rows(index, open_rows, complete=True)
+        if item["state"] == State.MATCHED_TP1.value
+    }
