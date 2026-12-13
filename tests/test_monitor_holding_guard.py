@@ -503,12 +503,18 @@ def test_delivery_fenced_before_transport_and_confirmed_as_one_batch(isolated, m
     box = monitor.monitor_outbox
     initial = c.path.read_bytes()
     assert json.loads(c.outbox.read_text())["delivery_state"] == "READY"
+    # Host checkpoint readers retain the same access as with the former
+    # write_text producer, including on a freshly created mount.
+    previous = c.outbox.with_name("writer-mode")
+    previous.write_text("fixture")
+    assert c.outbox.stat().st_mode == previous.stat().st_mode
     calls = []
 
     def fake_transport(notifications, **kwargs):
         calls.append(len(notifications))
         record = json.loads(c.outbox.read_text())
         assert record["schema_version"] == 2 and record["delivery_state"] == "IN_FLIGHT"
+        assert c.outbox.stat().st_mode == previous.stat().st_mode
         with pytest.raises(box.PendingNotification):
             box.acknowledge(c.outbox, "not-this-attempt")
         with pytest.raises(box.PendingNotification):

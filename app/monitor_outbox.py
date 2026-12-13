@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,16 +48,16 @@ def _exclusive(path: Path):
 def _store(path: Path, payload: dict, directory: int, *, new: bool) -> None:
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":")).encode()
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            temp.unlink(missing_ok=True)
-            raise
+    # Keep the previous writer's umask/ACL behavior. In Compose the worker
+    # and the host checkpoint reader are different users; a 0600 tempfile
+    # owned by the worker would make the staged batch unreadable to the host.
+    temp = path.parent / f".monitor-{uuid.uuid4().hex}.tmp"
+    stream = temp.open("xb")
     try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
         if new:
             os.link(temp, path)  # never replace an outstanding delivery
         else:
