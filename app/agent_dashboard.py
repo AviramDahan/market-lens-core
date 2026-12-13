@@ -508,6 +508,23 @@ def _current_scan_setups(
     return matching
 
 
+def _unattributed_legacy_cards(run: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Older snapshots held undated cards and no scanner evidence at all."""
+    evidence_keys = ("latest_scan_timestamp", "latest_scan_run_id", "result_cards_read",
+                     "scan_coverage", "scan_complete", "scan_status", "run_status", "missing_tickers")
+    if not rows or is_monitor_update(run) or any(key in run for key in evidence_keys):
+        return False
+    if any(summary_value(run.get("summary_text"), label) for label in ("Scan status", "Run status")):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or row.get("run_date"):
+            return False
+        decision = row.get("decision_json") or {}
+        if not isinstance(decision, dict) or decision.get("timestamp"):
+            return False
+    return True
+
+
 def scope_snapshot_candidates(dashboard: dict[str, Any]) -> None:
     """Repair the response copy of snapshots written with the old last-25 fallback."""
     raw = dashboard.get("latest_run") if isinstance(dashboard.get("latest_run"), dict) else {}
@@ -516,6 +533,9 @@ def scope_snapshot_candidates(dashboard: dict[str, Any]) -> None:
     if "latest_scan_timestamp" not in raw and not is_monitor_update(raw):
         stamp = raw.get("timestamp")
     rows = dashboard.get("latest_setups") if isinstance(dashboard.get("latest_setups"), list) else []
+    if _unattributed_legacy_cards(raw, rows):
+        return
+
     matching = _current_scan_setups(rows, stamp, raw, run["scan_status"], run["scan_coverage"])
     if matching and len(matching) == len(rows) and run["scan_complete"]:
         return

@@ -302,3 +302,18 @@ def test_snapshot_count_is_only_a_bound_when_recorded(evidence, expected):
     saved = {"latest_run": {"timestamp": LATER, **evidence}, "latest_setups": rows}
     dashboard.scope_snapshot_candidates(saved)
     assert [row["ticker"] for row in saved["latest_setups"]] == expected
+
+
+@pytest.mark.parametrize("evidence,keep", [
+    ({}, True),
+    ({"scan_coverage": {"requested": 3, "received": 0}}, False),
+    ({"result_cards_read": 1, "tickers_requested": 3}, False),
+    ({"summary_text": "Scan status: completed: 0 results; 3 unavailable"}, False),
+    ({"run_id": "monitor_only"}, False),
+])
+def test_undated_legacy_cards_only_survive_without_scanner_evidence(evidence, keep):
+    rows = [{"ticker": "LEGACY", "action": "WATCH_READY"}]
+    saved = {"latest_run": {"timestamp": LATER, **evidence}, "latest_setups": rows}
+    enriched = main.enrich_agent_dashboard_snapshot(saved)
+    assert enriched["latest_setups"] == (rows if keep else [])
+    assert enriched["decision_diagnostics"]["watch_ready_count"] == int(keep)
