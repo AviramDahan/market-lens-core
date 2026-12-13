@@ -61,7 +61,11 @@ from app.weak_sector_override import (
     measure_sector_gate_counterfactual,
     persist_first_observations,
 )
-from app.workbook_retention import compact_setup_watchlist, save_workbook_atomically
+from app.workbook_retention import (
+    compact_setup_watchlist,
+    next_journal_row,
+    save_workbook_atomically,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2458,7 +2462,7 @@ def append_trade_log_row(
     screenshot_path: Path,
 ) -> None:
     ws = wb["Trade Log"]
-    row = next_row(ws)
+    row = next_journal_row(ws)
     ws.cell(row, 1, timestamp)
     ws.cell(row, 2, decision.action)
     ws.cell(row, 3, result.ticker)
@@ -2717,7 +2721,7 @@ def append_update_log(
     decision_path: Path,
 ) -> None:
     ws = wb["Update Log"]
-    row = next_row(ws)
+    row = next_journal_row(ws)
     actions = ", ".join(f"{ticker}:{decision.action}" for ticker, decision in decisions.items())
     ws.cell(row, 1, timestamp)
     ws.cell(row, 2, run_id)

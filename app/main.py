@@ -25,12 +25,13 @@ from app.agent_dashboard import (
     compute_full_trade_performance,
     compute_realized_pnl,
     dashboard_section_payload,
-    enrich_latest_run_status,
     load_monitor_status,
     load_period_summary,
+    parse_selected_date_end,
     parse_timestamp,
     refresh_system_health_ages,
     sanitize_dashboard_media_urls,
+    scope_snapshot_candidates,
     to_float,
     with_position_calculations,
 )
@@ -284,6 +285,7 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
 def enrich_agent_dashboard_snapshot(dashboard: dict) -> dict:
     """Backfill lightweight analytics when Render is serving an older snapshot."""
     dashboard = sanitize_dashboard_media_urls(dashboard, PROJECT_ROOT)
+    scope_snapshot_candidates(dashboard)
     latest_setups = dashboard.get("latest_setups") if isinstance(dashboard.get("latest_setups"), list) else []
     decision_diagnostics = dashboard.get("decision_diagnostics")
     diagnostic_drilldowns = (
@@ -353,9 +355,7 @@ def enrich_agent_dashboard_snapshot(dashboard: dict) -> dict:
     if "position_timeline" not in dashboard:
         dashboard["position_timeline"] = build_position_timeline(positions)
 
-    latest_run = dashboard.get("latest_run") if isinstance(dashboard.get("latest_run"), dict) else {}
-    latest_run = enrich_latest_run_status(latest_run)
-    dashboard["latest_run"] = latest_run
+    latest_run = dashboard["latest_run"]
     latest_dt = parse_timestamp(latest_run.get("timestamp"))
     summary_dir = AGENT_RESULTS_DIR / "summaries"
     if "daily_summary" not in dashboard:
@@ -631,6 +631,8 @@ async def get_agent_dashboard(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
 ) -> dict:
+    if date is not None and parse_selected_date_end(date) is None:
+        raise HTTPException(status_code=422, detail="Expected a valid date in YYYY-MM-DD format.")
     version = dashboard_refresh_version() if not date else ""
     dashboard = current_agent_dashboard() if not date else cached_agent_dashboard(date)
     if section:
@@ -664,7 +666,10 @@ async def create_agent_diagnostic_chart(
     diagnostic_key: str = Query(default="WATCH_READY", max_length=40),
     analysis_period: str = Query(default="6mo", pattern="^(3mo|6mo|1y|2y)$"),
     min_rr: float = Query(default=2.0, ge=0.1, le=10),
+    date: str | None = None,
 ) -> dict:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="History only supports saved charts.")
     normalized_ticker = ticker.upper().strip()
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", normalized_ticker):
         raise HTTPException(status_code=400, detail="Invalid ticker.")
@@ -1612,7 +1617,9 @@ def trigger_scan_force_enabled() -> bool:
 
 
 @app.get("/agent/tracker")
-async def get_agent_tracker() -> FileResponse:
+async def get_agent_tracker(date: str | None = None) -> FileResponse:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="No historical workbook is available.")
     sync_agent_results_if_enabled(PROJECT_ROOT)
     tracker_path = AGENT_TRACKER_DIR / TRACKER_NAME
     if not tracker_path.exists():

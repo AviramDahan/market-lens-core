@@ -137,9 +137,12 @@ def promotion_targets(stage: ScannerStage, repo: Path, state: Path) -> list[tupl
 
 
 def promote_stage(stage: ScannerStage, repo: Path, state: Path) -> None:
-    destinations = promotion_targets(stage, repo, state)
+    promote_files(stage.root, promotion_targets(stage, repo, state))
 
-    rollback = stage.root / "rollback"
+
+def promote_files(root: Path, destinations: list[tuple[Path, Path]]) -> None:
+    """Host-owned per-file replacement with rollback on ordinary errors, under writer.lock."""
+    rollback = root / "rollback"
     applied: list[tuple[Path, Path | None]] = []
     try:
         for source, target in destinations:
@@ -149,7 +152,7 @@ def promote_stage(stage: ScannerStage, repo: Path, state: Path) -> None:
                 previous = rollback / str(len(applied))
                 previous.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, previous)
-            temporary = stage.root / f"promote-{uuid.uuid4().hex}"
+            temporary = root / f"promote-{uuid.uuid4().hex}"
             shutil.copy2(source, temporary)
             with temporary.open("r+b") as copied:
                 os.fsync(copied.fileno())

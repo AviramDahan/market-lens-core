@@ -280,7 +280,11 @@ document.addEventListener("DOMContentLoaded", () => {
   setupMediaModal();
   setupSectionHelpModal();
   setupDiagnosticModal();
-  loadDashboard(selectedDate);
+  if (params.has("date") && !historyDate.value) {
+    setSnapshotMessage("Choose a valid snapshot date or select Latest.");
+  } else {
+    loadDashboard(selectedDate);
+  }
   updateScheduleIndicators();
   state.scheduleTimer = window.setInterval(updateScheduleIndicators, 1000);
   document.addEventListener("visibilitychange", () => {
@@ -300,11 +304,34 @@ async function fetchDashboardPayload(url) {
   }
 }
 
+function setSnapshotMessage(message) {
+  const notice = document.getElementById("snapshotMessage");
+  notice.hidden = !message;
+  notice.textContent = message;
+  // Keep the date picker and Latest available even when the requested snapshot is missing.
+  document.querySelectorAll("#snapshotMessage ~ *").forEach(element => {
+    element.style.display = message ? "none" : "";
+  });
+  document.getElementById("latestSnapshot").disabled = !state.selectedDate && !message;
+  const tracker = document.getElementById("trackerLink");
+  const url = !message && !state.selectedDate && state.data?.tracker_url;
+  tracker.style.display = url ? "" : "none";
+  if (url) tracker.href = url;
+  else tracker.removeAttribute("href");
+}
+
 async function loadDashboard(selectedDate = "", { preserveView = false } = {}) {
   const generation = ++state.dashboardLoadGeneration;
   const previousRunId = state.data?.latest_run?.latest_scan_run_id || state.data?.latest_run?.run_id;
   state.selectedDate = selectedDate;
-  if (!preserveView) stopLivePrices();
+  if (!preserveView) {
+    stopLivePrices();
+    closeDiagnosticModal();
+    closeMediaModal();
+    closeSectionHelpModal();
+    state.data = null;
+    setSnapshotMessage("Loading snapshot…");
+  }
   try {
     const params = new URLSearchParams();
     if (selectedDate) params.set("date", selectedDate);
@@ -319,12 +346,15 @@ async function loadDashboard(selectedDate = "", { preserveView = false } = {}) {
       state.tradesExpanded = false;
     }
     syncDateUrl(selectedDate);
+    if (!preserveView) setSnapshotMessage("");
     renderDashboard(state.data);
   } catch (error) {
     if (generation !== state.dashboardLoadGeneration) return;
     if (preserveView) throw error;
-    document.getElementById("runStatus").textContent = "Error";
-    document.getElementById("summaryText").textContent = error.message;
+    state.data = null;
+    resetPagedCollections({});
+    syncDateUrl(selectedDate);
+    setSnapshotMessage(error.message || "Snapshot unavailable");
   }
 }
 
@@ -335,8 +365,15 @@ function resetPagedCollections(data, { preserveView = false, previousRunId = "" 
   const actions = data.latest_setups || [];
   const trades = data.recent_trades || [];
   const scanId = data.latest_run?.latest_scan_run_id || data.latest_run?.run_id;
-  const keepActionTail = preserveView && scanId === previousRunId &&
-    actions.every((row, index) => row.ticker === state.actions[index]?.ticker);
+  const keepActionTail = preserveView && scanId && scanId === previousRunId &&
+    data.latest_run?.run_status === "COMPLETE" && actions.length > 0 &&
+    Number(actionPage.total) === state.actionTotal &&
+    actions.every((row, index) => row.ticker === state.actions[index]?.ticker &&
+      row.run_date === state.actions[index]?.run_date);
+  if (preserveView && !keepActionTail) {
+    closeDiagnosticModal();
+    closeSectionHelpModal();
+  }
   const keepTradeTail = preserveView && Number(tradePage.total) === state.tradeTotal &&
     trades.every((row, index) => row.ticker === state.trades[index]?.ticker &&
       row.timestamp === state.trades[index]?.timestamp && row.action === state.trades[index]?.action);
@@ -430,8 +467,6 @@ function renderDashboard(data) {
   if (snapshot.available_dates.length) {
     historyDate.max = snapshot.available_dates[snapshot.available_dates.length - 1];
   }
-  document.getElementById("latestSnapshot").disabled = !snapshot.selected_date;
-  document.getElementById("trackerLink").href = data.tracker_url;
   document.getElementById("lastRun").textContent = formatScanDate(data.latest_run.timestamp);
   const runStatus = String(data.latest_run.run_status || "FAILED").toUpperCase();
   const runStatusElement = document.getElementById("runStatus");
@@ -442,9 +477,10 @@ function renderDashboard(data) {
   const received = Number(coverage.received ?? data.latest_run.tickers.length ?? 0);
   const requested = Number(coverage.requested ?? received);
   const missing = Number(coverage.missing ?? data.latest_run.missing_tickers?.length ?? 0);
-  document.getElementById("tickerCount").textContent = received;
+  const scanUnavailable = coverage.source === "unavailable";
+  document.getElementById("tickerCount").textContent = scanUnavailable ? "—" : received;
   const scanCoverageMeta = document.getElementById("scanCoverageMeta");
-  scanCoverageMeta.textContent = requested
+  scanCoverageMeta.textContent = scanUnavailable ? "No scan recorded" : requested
     ? `${received}/${requested} results${missing ? ` · ${missing} unavailable` : ""}${coverage.estimated ? " · historical estimate" : ""}`
     : `${received} results`;
   const missingTickers = data.latest_run.missing_tickers || [];
@@ -459,7 +495,8 @@ function renderDashboard(data) {
       ? "Focused recovery completed; no missing cards recovered"
       : "";
   scanCoverageMeta.title = [
-    missingTickers.length ? `Unavailable: ${missingTickers.join(", ")}` : "Complete provider coverage",
+    scanUnavailable ? "No scan recorded" : missingTickers.length ? `Unavailable: ${missingTickers.join(", ")}`
+      : missing ? `${missing} unavailable` : "Complete provider coverage",
     recoveryDetail,
   ].filter(Boolean).join(". ");
   document.getElementById("validSetups").textContent = data.latest_run.valid_setups;
@@ -518,10 +555,10 @@ function setCollapsibleSection(key, expanded, options = {}) {
     `;
   });
   if (key === "equity" && state.chartSections[key] && state.data && !options.skipChartRender) {
-    window.requestAnimationFrame(() => renderEquity(state.data.equity_curve, state.data.summary));
+    window.requestAnimationFrame(() => state.data && renderEquity(state.data.equity_curve, state.data.summary));
   }
   if (key === "positionCharts" && state.chartSections[key] && state.data && !options.skipChartRender) {
-    window.requestAnimationFrame(() => renderPositionCharts(state.data.open_positions || []));
+    window.requestAnimationFrame(() => state.data && renderPositionCharts(state.data.open_positions || []));
   }
   if (window.lucide) {
     window.lucide.createIcons();
@@ -1036,8 +1073,8 @@ function renderDiagnostics(diagnostics, dailySummary, weeklySummary) {
   const blockers = diagnostics.blockers || {};
   const actionCounts = diagnostics.action_counts || {};
   const cards = [
-    { key: "BUY", label: "BUY", value: actionCounts.BUY_SIMULATED || dailySummary.BUY_SIMULATED_count || 0, detail: "Actual simulated entries" },
-    { key: "WATCH_READY", label: "WATCH_READY", value: diagnostics.watch_ready_count || dailySummary.WATCH_READY_count || 0, detail: "Closest staged candidates" },
+    { key: "BUY", label: "BUY", value: actionCounts.BUY_SIMULATED ?? 0, detail: "Actual simulated entries" },
+    { key: "WATCH_READY", label: "WATCH_READY", value: diagnostics.watch_ready_count ?? 0, detail: "Closest staged candidates" },
     { key: "MARKET_BLOCKED", label: "Market Blocked", value: blockers["BEAR blocks new buys"] || 0, detail: "BEAR policy disables new entries" },
     { key: "RR_BLOCKED", label: "R/R Blocked", value: blockers["R/R below gate"] || 0, detail: "Failed weighted/net reward" },
     { key: "SCORE_BLOCKED", label: "Score Blocked", value: blockers["Setup score below gate"] || 0, detail: "Below regime threshold" },
@@ -1593,6 +1630,9 @@ function defaultDiagnosticFilters() {
 
 async function loadDiagnosticPage(reset = false) {
   if (!state.diagnostic.key || state.diagnostic.loading) return;
+  const diagnostic = state.diagnostic;
+  const generation = state.dashboardLoadGeneration;
+  const isCurrent = () => generation === state.dashboardLoadGeneration && diagnostic === state.diagnostic;
   state.diagnostic.loading = true;
   renderDiagnosticModalContent();
   try {
@@ -1612,6 +1652,7 @@ async function loadDiagnosticPage(reset = false) {
     const response = await fetch(`/agent/data?${params}`);
     if (!response.ok) throw new Error(`Diagnostics failed: ${response.status}`);
     const page = await response.json();
+    if (!isCurrent()) return;
     if (page.status !== "ok") throw new Error(page.error || "Diagnostics unavailable");
     state.diagnostic.items = reset ? page.items || [] : state.diagnostic.items.concat(page.items || []);
     state.diagnostic.total = Number(page.total || state.diagnostic.items.length);
@@ -1619,6 +1660,7 @@ async function loadDiagnosticPage(reset = false) {
     state.diagnostic.facets = page.facets || {};
     syncDiagnosticFilterControls();
   } catch (error) {
+    if (!isCurrent()) return;
     const fallback = localDiagnosticItems(state.diagnostic.key);
     if (reset && fallback.length) {
       state.diagnostic.items = fallback;
@@ -1630,8 +1672,8 @@ async function loadDiagnosticPage(reset = false) {
         `<div class="empty-state compact">${escapeHtml(error.message || "Diagnostics unavailable")}</div>`;
     }
   } finally {
-    state.diagnostic.loading = false;
-    renderDiagnosticModalContent();
+    diagnostic.loading = false;
+    if (isCurrent()) renderDiagnosticModalContent();
   }
 }
 
@@ -1705,6 +1747,8 @@ function renderDiagnosticItems(items) {
         ? `<button class="diagnostic-chart-button" type="button" data-full-src="${escapeHtml(item.chart_url)}?v=${Date.now()}">
             <img src="${escapeHtml(item.chart_url)}?v=${Date.now()}" alt="${escapeHtml(item.ticker)} chart" loading="lazy" decoding="async" />
           </button>`
+        : state.selectedDate
+        ? '<div class="diagnostic-chart-missing"><span>No chart saved</span></div>'
         : `<div class="diagnostic-chart-missing">
             <span>No chart saved</span>
             <button class="icon-button secondary generate-diagnostic-chart" type="button" data-ticker="${escapeHtml(item.ticker || "")}">
@@ -1807,7 +1851,8 @@ function attachDiagnosticItemListeners() {
 
 async function generateDiagnosticChart(button) {
   const ticker = button.dataset.ticker || "";
-  if (!ticker || button.disabled) return;
+  if (state.selectedDate || !ticker || button.disabled) return;
+  const generation = state.dashboardLoadGeneration;
   button.disabled = true;
   button.querySelector("span").textContent = "Generating";
   try {
@@ -1817,6 +1862,7 @@ async function generateDiagnosticChart(button) {
     });
     const response = await fetch(`/agent/diagnostic-chart?${params}`, { method: "POST" });
     const payload = await response.json().catch(() => ({}));
+    if (generation !== state.dashboardLoadGeneration) return;
     if (!response.ok || payload.status !== "ok") {
       throw new Error(payload.detail || `Chart failed (${response.status})`);
     }

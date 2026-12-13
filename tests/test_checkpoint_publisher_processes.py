@@ -252,9 +252,402 @@ def _scenario(root: Path):
                 pass
 
 
+def _competing_writers(root: Path):
+    """Cooperating host writers; omit Docker, remote git, prices and notification delivery."""
+    from openpyxl import load_workbook
+    from app.workbook_retention import enforce_tracker_size, save_workbook_atomically
+    from deploy.hetzner import archive_checkpoint as checkpoint, host_archive as archive
+    from deploy.hetzner import local_write_fence as fence, run_runtime as runtime
+
+    repo, state = _make_source(root)
+    (state / "monitor").mkdir()
+    tracker = repo / checkpoint.TRACKER.removeprefix("repo/")
+    revision = (state / "deployed_revision").read_text()
+    store = FakeStore(root / "fake-archive")
+    backend = checkpoint.Checkpoints(repo, state, store=store)
+    checkpoint.require_headroom = fence.require_headroom = runtime.require_headroom = lambda *_: None
+    runtime.REPO, runtime.STATE, runtime.TRACKER = repo, state, tracker
+    runtime.Checkpoints = lambda *_: backend
+    runtime.archive_enabled = lambda: True
+    runtime.output = lambda *_: revision
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected command, alert or delivery")
+
+    def preflight():
+        _assert_locked(state / "writer.lock")
+        fence.recover_local_write(backend, revision)
+        backend.recover()
+
+    runtime.require_live_preflight = preflight
+    os.environ["MARKET_LENS_ISOLATE_MONITOR"] = "false"
+    runtime.run = runtime.report_runtime_alert = runtime.deliver = forbidden
+    with runtime.writer_lock():
+        baseline = backend.save(revision, bootstrap=True)
+
+    def scanner(command, *, timeout, stage):
+        assert stage is not None
+        if command[-1] == "deploy/hetzner/postprocess.py":
+            return
+        assert command[-1] == "agent/market_lens_ui_agent.py"
+        assert (stage.tracker / tracker.name).read_bytes() == tracker.read_bytes()
+        _write_json(stage.results / "runtime/market_lens_agent_stale.json",
+                    {"run_status": "COMPLETE", "result_cards_read": 1})
+        (root / "staged").touch()
+        _wait_for_file(root / "attempt-promotion")
+
+    def monitor(command, *, timeout):
+        _assert_locked(state / "writer.lock")
+        if command[-1] == "deploy/hetzner/postprocess.py":
+            result = enforce_tracker_size(tracker, rewrite_bytes=1, max_rows=1)
+            assert result["retention"]["rows_removed"] == 1
+            return
+        assert command[-1] == "agent/position_monitor.py"
+        (root / "attempt-promotion").touch()
+        deadline = time.monotonic() + WAIT_SECONDS
+        waiter = state / "coordination/scanner_wait.json"
+        while json.loads(waiter.read_text())["status"] != "WAITING_FOR_WRITER":
+            assert time.monotonic() < deadline, "Scanner never contended for the real lock"
+            time.sleep(0.02)
+        book = load_workbook(tracker)
+        try:
+            assert book["Open Positions"]["B2"].value == 2
+            book["Open Positions"]["B2"] = 1
+            book["Trade Log"].append(["QA_FIXTURE", "TAKE_PARTIAL_PROFIT"])
+            watch = book.create_sheet("Setup Watchlist")
+            for value in ("header", "old", "new"):
+                watch.append([value])
+            save_workbook_atomically(book, tracker)
+        finally:
+            book.close()
+        _write_json(state / "monitor/latest_status.json",
+                    {"run_id": "qa", "status": "MONITOR_OK", "event_count": 1})
+        _write_json(state / "outbox/monitor.json", {
+            "schema_version": 1, "events": [{"position": {"quantity": 2}, "event": {
+                "ticker": "QA_FIXTURE", "action": "TAKE_PARTIAL_PROFIT", "quantity": 1,
+                "triggered_at": "2026-09-04T14:13:00Z", "trigger_price": 110,
+                "high": 111, "low": 108, "close": 109, "cash_in": 110, "note": "qa",
+            }}],
+        })
+
+    child = os.fork()
+    if child == 0:
+        try:
+            runtime.worker = scanner
+            sys.argv = ["run_runtime.py", "scanner"]
+            with pytest.raises(runtime.ScannerSnapshotStale):
+                runtime.main()
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+
+    # Fault only the monitor process, after freezing and before verification.
+    failed = {}
+
+    def fail_upload(generation, name, path):
+        _assert_locked(state / "writer.lock")
+        pending = json.loads((backend.root / "pending.json").read_text())
+        assert pending["generation"] == generation
+        assert backend.receipt()["manifest"] == baseline["manifest"]
+        failed.update(generation=generation, snapshot=tracker.read_bytes())
+        raise OSError("offline publish interruption")
+
+    store.put = fail_upload
+    _wait_for_file(root / "staged")
+    runtime.worker = monitor
+    sys.argv = ["run_runtime.py", "monitor"]
+    with pytest.raises(OSError, match="offline publish interruption"):
+        runtime.main()
+    assert _wait_pid(child) == 0
+    # The queued scanner recovered the frozen generation, then rejected its
+    # private pre-monitor snapshot. Retry must not rerun the event or re-freeze.
+    assert not (backend.root / "pending.json").exists()
+    assert not (backend.root / "local_write.json").exists()
+    assert not (repo / "agent_results/runtime/market_lens_agent_stale.json").exists()
+    assert not (state / "monitor/latest_persisted.json").exists()
+    with runtime.writer_lock(priority=True):
+        preflight()
+        receipt = backend.receipt()
+    assert receipt["manifest"]["generation"] == failed["generation"]
+    assert receipt["proof"]["delivery_state"] == "VERIFIED_PENDING_DELIVERY"
+    destination = root / "disposable-restore"
+    proof = archive.restore(receipt["manifest"], destination, store.get)
+    assert proof["all_hashes_verified"] and proof["workbook_verified"]
+    restored = destination / checkpoint.TRACKER
+    assert restored.read_bytes() == tracker.read_bytes() == failed["snapshot"]
+    assert (destination / "runtime/outbox/monitor.json").read_bytes() == (
+        state / "outbox/monitor.json").read_bytes()
+    book = load_workbook(restored, read_only=True)
+    try:
+        assert book["Open Positions"]["B2"].value == 1
+        assert list(book["Trade Log"].values)[1:] == [("QA_FIXTURE", "TAKE_PARTIAL_PROFIT")]
+        assert list(book["Setup Watchlist"].values) == [("header",), ("new",)]
+    finally:
+        book.close()
+
+
+def _late_worker(root: Path, tracker: Path, runtime_dir: Path, results: Path):
+    """Independent process: like a container, it never inherits the host flock."""
+    from openpyxl import load_workbook
+    from app.workbook_retention import save_workbook_atomically
+
+    for path in (tracker, runtime_dir, results):
+        assert path.resolve().is_relative_to(root.resolve())
+    book = load_workbook(tracker)
+    try:
+        assert book.active["B2"].value == 2
+        _write_json(root / "worker-ready", {"pid": os.getpid(), "parent": os.getppid()})
+        _wait_for_file(root / "resume-late")
+        book.active["B2"] = 1
+        save_workbook_atomically(book, tracker)
+        _write_json(runtime_dir / "monitor/latest_status.json", {"run_id": "orphan"})
+        _write_json(runtime_dir / "outbox/monitor.json", {"run_id": "orphan"})
+        (results / "position_monitor/orphan.md").write_text("late")
+    finally:
+        book.close()
+
+
+def _orphan_writer(root: Path, isolated: bool):
+    from openpyxl import load_workbook
+    from app.workbook_retention import save_workbook_atomically
+    from deploy.hetzner import archive_checkpoint as checkpoint
+    from deploy.hetzner import local_write_fence as fence, run_runtime as runtime
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    assert libc.prctl(36, 1, 0, 0, 0) == 0  # Adopt the worker on owner death.
+    repo, state = _make_source(root)
+    (state / "monitor").mkdir()
+    (repo / "agent_results/position_monitor").mkdir()
+    tracker = repo / checkpoint.TRACKER.removeprefix("repo/")
+    revision = (state / "deployed_revision").read_text()
+    backend = checkpoint.Checkpoints(repo, state, store=FakeStore(root / "fake-archive"))
+    checkpoint.require_headroom = fence.require_headroom = runtime.require_headroom = lambda *_: None
+    runtime.REPO, runtime.STATE, runtime.TRACKER = repo, state, tracker
+    runtime.Checkpoints = lambda *_: backend
+    runtime.archive_enabled = lambda: True
+    runtime.output = lambda *_: revision
+    runtime.require_live_preflight = lambda: _assert_locked(state / "writer.lock")
+    with runtime.writer_lock():
+        backend.save(revision, bootstrap=True)
+
+    def offline_compose(*args, timeout, env):
+        assert args[-3:] == ("worker", "python", "agent/position_monitor.py")
+        paths = (tracker, state, repo / "agent_results")
+        if isolated:
+            assert str(runtime.STAGE_COMPOSE) in args
+            paths = (Path(env["MARKET_LENS_STAGE_TRACKER_DIR"]) / tracker.name,
+                     Path(env["MARKET_LENS_STAGE_RUNTIME_DIR"]),
+                     Path(env["MARKET_LENS_STAGE_RESULTS_DIR"]))
+        else:
+            assert env is None and str(runtime.STAGE_COMPOSE) not in args
+        subprocess.run([sys.executable, str(THIS_FILE), "--late-worker", str(root),
+                        *map(str, paths)], check=True, close_fds=True, timeout=timeout)
+
+    owner = os.fork()
+    if owner == 0:
+        try:
+            runtime.run = offline_compose
+            os.environ["MARKET_LENS_ISOLATE_MONITOR"] = "true" if isolated else "false"
+            sys.argv = ["run_runtime.py", "monitor"]
+            runtime.main()
+        except BaseException:
+            traceback.print_exc()
+        os._exit(1)  # Normal return would mean the kill was not exercised.
+
+    _wait_for_file(root / "worker-ready")
+    worker = json.loads((root / "worker-ready").read_text())
+    assert worker["parent"] == owner
+    _assert_locked(state / "writer.lock")
+    os.kill(owner, signal.SIGKILL)
+    assert _wait_pid(owner) == -signal.SIGKILL
+    with runtime.writer_lock(priority=True):
+        # No change yet: current recovery legitimately sees an untouched baseline.
+        fence.recover_local_write(backend, revision)
+        assert not (backend.root / "local_write.json").exists()
+        book = load_workbook(tracker)
+        try:
+            book.active["B2"] = 7
+            save_workbook_atomically(book, tracker)
+        finally:
+            book.close()
+        newer = tracker.read_bytes()
+        receipt = backend.save(revision)
+        (root / "resume-late").touch()
+        assert _wait_pid(worker["pid"]) == 0
+        _assert_locked(state / "writer.lock")
+        for path in (state / "monitor/latest_status.json", state / "outbox/monitor.json",
+                     repo / "agent_results/position_monitor/orphan.md"):
+            assert path.exists() is not isolated
+        if isolated:
+            assert tracker.read_bytes() == newer
+            assert backend.recover()["manifest"] == receipt["manifest"]
+        else:
+            assert tracker.read_bytes() != newer
+            with pytest.raises(RuntimeError, match="differs from checkpoint"):
+                backend.recover()
+        visible = load_workbook(tracker, read_only=True)
+        try:
+            assert visible.active["B2"].value == (7 if isolated else 1)
+        finally:
+            visible.close()
+
+
+def test_legacy_monitor_child_can_overwrite_a_new_lock_owner(tmp_path):
+    _run_scenario(tmp_path, "--orphan-legacy")
+
+
+def test_isolated_monitor_child_cannot_overwrite_a_new_lock_owner(tmp_path):
+    _run_scenario(tmp_path, "--orphan-isolated")
+
+
+@pytest.mark.parametrize("mode", ["hold", "event", "bad_outbox", "bad_dashboard", "interrupted", "stale"])
+def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, monkeypatch, mode):
+    from openpyxl import Workbook, load_workbook
+    from agent import position_monitor as monitor
+    from app import agent_dashboard as dashboard
+    from deploy.hetzner import archive_checkpoint as checkpoint, local_write_fence as fence
+    from deploy.hetzner import postprocess, run_runtime as runtime, staged_monitor
+
+    repo, state = _make_source(tmp_path)
+    tracker = repo / checkpoint.TRACKER.removeprefix("repo/")
+    revision = (state / "deployed_revision").read_text()
+    entry = "2026-09-04T14:00:00Z"
+    metadata = '{"trade_id":"qa-1"}'
+    wb = Workbook()
+    wb.active.title = "Open Positions"
+    for name in ("Settings", "Trade Log", "Update Log", "Setup Watchlist"):
+        wb.create_sheet(name)
+    for sheet in wb:
+        sheet.append(["header"])
+    wb["Settings"].append(["starting_capital_usd", 1000])
+    wb.active.append(["QA", entry, 100, 100, 2, 95, 110, 120, "OPEN", 0, 0, 200, 10,
+                      "fixture", None, None, None, metadata])
+    wb["Trade Log"].append([entry, "BUY_SIMULATED", "QA", 100, None, 2, 1, 200, 0, 200, 0,
+                            95, 110, 120, 10, None, None, None, None, metadata, "qa-1"])
+    wb.save(tracker)
+    wb.close()
+    before = tracker.read_bytes()
+    backend = checkpoint.Checkpoints(repo, state, store=FakeStore(tmp_path / "fake-archive"))
+    for module in (checkpoint, fence, runtime):
+        monkeypatch.setattr(module, "require_headroom", lambda *_: None)
+    for name, value in (("REPO", repo), ("STATE", state), ("TRACKER", tracker),
+                        ("Checkpoints", lambda *_: backend), ("archive_enabled", lambda: True),
+                        ("output", lambda *_: revision), ("require_live_preflight", backend.recover)):
+        monkeypatch.setattr(runtime, name, value)
+    with runtime.writer_lock():
+        baseline = backend.save(revision, bootstrap=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Synthetic monitor reached an external path")
+
+    def outcome(position, **kwargs):
+        if mode == "hold" or position["partial_taken"]:
+            return monitor.MonitorResult("QA", "HOLD", 110)
+        event = monitor.PositionEvent("QA", "TAKE_PARTIAL_PROFIT", "2026-09-04T14:13:00Z",
+                                      110, 111, 108, 109, 1, 110, "QA", trade_id="qa-1")
+        return monitor.MonitorResult("QA", "EVENT", 110, event)
+
+    calls = []
+
+    def worker(command, *, timeout, stage):
+        _assert_locked(state / "writer.lock")
+        calls.append(command[-1])
+        assert tracker.read_bytes() == before
+        assert not (state / "monitor/latest_status.json").exists()
+        assert not (state / "outbox/monitor.json").exists()
+        assert stage.book.parent != tracker.parent
+        if command[-1] == "agent/position_monitor.py":
+            settings = monitor.MonitorSettings(stage.book, stage.results, "5d", "1m", False, "")
+            monkeypatch.setattr(monitor, "load_settings", lambda: settings)
+            monkeypatch.setenv("MARKET_LENS_MONITOR_HEARTBEAT_PATH", str(stage.heartbeat))
+            monkeypatch.setenv("MARKET_LENS_MONITOR_NOTIFICATION_OUTBOX", str(stage.outbox))
+            monitor.main()
+            if mode == "bad_outbox":
+                payload = json.loads(stage.outbox.read_text())
+                _write_json(stage.outbox, {**payload, "run_id": "old"})
+            return
+        assert command[-1] == "deploy/hetzner/postprocess.py"
+        if mode == "interrupted":
+            raise RuntimeError("interrupted after evaluation")
+        monkeypatch.setattr(postprocess, "Path", lambda _: stage.root)
+        postprocess.main()
+        if mode == "bad_dashboard":
+            _write_json(stage.results / "dashboard_snapshot.json", {"status": "ok"})
+        if mode == "stale":
+            tracker.write_bytes(b"newer writer")
+
+    def pending(kind):
+        assert kind == "monitor"
+        assert backend.receipt()["proof"]["delivery_state"] == "VERIFIED_PENDING_DELIVERY"
+        raise runtime.RuntimeDeliveryFailure("delivery deliberately withheld")
+
+    monkeypatch.setattr(runtime, "run", forbidden)
+    monkeypatch.setattr(runtime, "worker", worker)
+    monkeypatch.setattr(runtime, "deliver", pending)
+    monkeypatch.setattr(monitor, "monitor_position", outcome)
+    monkeypatch.setattr(monitor, "fetch_intraday_frame", forbidden)
+    monkeypatch.setattr(monitor, "send_position_event_notifications", forbidden)
+    monkeypatch.setattr(dashboard, "sector_map", lambda: {})
+    monkeypatch.setattr(dashboard, "company_name_for", lambda _: "Fixture")
+    monkeypatch.setattr(staged_monitor, "CONTAINER_HISTORY", repo / "agent_results")
+    monkeypatch.setenv("MARKET_LENS_ISOLATE_MONITOR", "true")
+    monkeypatch.setattr(sys, "argv", ["run_runtime.py", "monitor"])
+    expected = {"event": "delivery deliberately withheld", "bad_outbox": "outbox differs",
+                "bad_dashboard": "dashboard identity", "interrupted": "interrupted after",
+                "stale": "baseline changed"}
+    if mode == "hold":
+        runtime.main()
+        assert calls == ["agent/position_monitor.py"]
+    else:
+        with pytest.raises(RuntimeError, match=expected[mode]):
+            runtime.main()
+    assert not list(state.glob("monitor-stage-*"))
+    assert not (state / "monitor/latest_persisted.json").exists()
+    assert (state / "monitor/latest_status.json").exists() == (mode in {"hold", "event"})
+    assert (state / "outbox/monitor.json").exists() == (mode == "event")
+    if mode == "event":
+        assert calls == ["agent/position_monitor.py", "deploy/hetzner/postprocess.py"]
+        assert not (backend.root / "local_write.json").exists()
+        assert backend.receipt()["manifest"] != baseline["manifest"]
+        saved = load_workbook(tracker, read_only=True)
+        try:
+            assert saved.active["E2"].value == 1
+            assert saved["Trade Log"]["K3"].value == 110
+            assert saved["Update Log"]["F2"].value == 910
+            assert saved["Update Log"]["G2"].value == 110
+        finally:
+            saved.close()
+    else:
+        assert tracker.read_bytes() == (b"newer writer" if mode == "stale" else before)
+        assert backend.receipt()["manifest"] == baseline["manifest"]
+        assert not (repo / "agent_results/position_monitor").exists()
+
+
+@pytest.mark.parametrize("flag, message", [("1", "Invalid monitor isolation"), ("true", "verified archive")])
+def test_isolation_never_silently_falls_back_to_direct_writes(tmp_path, monkeypatch, flag, message):
+    from deploy.hetzner import run_runtime as runtime
+
+    monkeypatch.setenv("MARKET_LENS_ISOLATE_MONITOR", flag)
+    monkeypatch.setattr(sys, "argv", ["run_runtime.py", "monitor"])
+    monkeypatch.setattr(runtime, "STATE", tmp_path)
+    monkeypatch.setattr(runtime, "archive_enabled", lambda: False)
+    monkeypatch.setattr(runtime, "require_live_preflight", lambda: pytest.fail("Started a writer"))
+    with pytest.raises(RuntimeError, match=message):
+        runtime.main()
+
+
 def test_orphaned_publisher_cannot_replace_newer_verified_cursor(tmp_path):
+    _run_scenario(tmp_path, "--scenario")
+
+
+def test_recovered_monitor_checkpoint_blocks_stale_scanner_promotion(tmp_path):
+    _run_scenario(tmp_path, "--writers")
+
+
+def _run_scenario(tmp_path, role):
     process = subprocess.Popen(
-        [sys.executable, str(THIS_FILE), "--scenario", str(tmp_path)], cwd=ROOT,
+        [sys.executable, str(THIS_FILE), role, str(tmp_path)], cwd=ROOT,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     try:
@@ -280,6 +673,15 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "--scenario":
             _scenario(Path(sys.argv[2]))
+            raise SystemExit(0)
+        if sys.argv[1] == "--writers":
+            _competing_writers(Path(sys.argv[2]))
+            raise SystemExit(0)
+        if sys.argv[1] == "--late-worker":
+            _late_worker(*map(Path, sys.argv[2:]))
+            raise SystemExit(0)
+        if sys.argv[1] in {"--orphan-legacy", "--orphan-isolated"}:
+            _orphan_writer(Path(sys.argv[2]), sys.argv[1] == "--orphan-isolated")
             raise SystemExit(0)
         if sys.argv[1] == "--publisher-child":
             raise SystemExit(_publisher_child(Path(sys.argv[2]), sys.argv[3:]))

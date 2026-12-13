@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.telegram_notifications import send_telegram_message
-from app.run_status import SUCCESSFUL_RUN_STATUSES, normalize_run_status
+from app.run_status import SUCCESSFUL_RUN_STATUSES, normalize_run_status, scanner_timestamp
 
 
 NEW_YORK_TZ = ZoneInfo("America/New_York")
@@ -100,16 +100,19 @@ def health_telegram_enabled() -> bool:
 
 def check_dashboard_payload(payload: dict[str, Any], max_scan_age_minutes: int, min_result_cards: int) -> list[HealthCheck]:
     checks: list[HealthCheck] = []
-    latest_run = payload.get("latest_run") or {}
+    latest_run = payload.get("latest_run")
+    latest_run = latest_run if isinstance(latest_run, dict) else {}
     summary_text = str(latest_run.get("summary_text") or "")
     raw_run_status = str(latest_run.get("run_status") or parse_summary_value(summary_text, "Run status"))
     scan_status = parse_summary_value(summary_text, "Scan status") or str(latest_run.get("scan_status") or "")
-    latest_ts = str(latest_run.get("timestamp") or payload.get("snapshot", {}).get("resolved_timestamp") or "")
+    latest_ts = scanner_timestamp(payload)
     age_minutes = timestamp_age_minutes(latest_ts)
-    result_cards = int_from_scan_status(scan_status) or len(latest_run.get("tickers") or [])
     coverage = latest_run.get("scan_coverage") if isinstance(latest_run.get("scan_coverage"), dict) else {}
-    requested = int(coverage.get("requested") or result_cards)
-    received = int(coverage.get("received") or result_cards)
+    tickers = latest_run.get("tickers")
+    legacy_count = len(tickers) if isinstance(tickers, list) else 0
+    fallback = int_from_scan_status(scan_status) if "completed:" in scan_status.lower() else legacy_count
+    received = _result_count(coverage.get("received", fallback))
+    requested = _result_count(coverage.get("requested", received))
     missing_tickers = latest_run.get("missing_tickers") if isinstance(latest_run.get("missing_tickers"), list) else []
     scan_complete = latest_run.get("scan_complete")
     if not isinstance(scan_complete, bool):
@@ -126,10 +129,10 @@ def check_dashboard_payload(payload: dict[str, Any], max_scan_age_minutes: int, 
     checks.append(
         HealthCheck(
             "Latest scan status",
-            run_status in SUCCESSFUL_RUN_STATUSES,
+            received > 0 and run_status in SUCCESSFUL_RUN_STATUSES,
             (
                 f"run_status={run_status}; coverage={received}/{requested}; "
-                f"missing={int(coverage.get('missing') or len(missing_tickers))}; "
+                f"missing={_result_count(coverage.get('missing', len(missing_tickers)))}; "
                 f"scan_status={scan_status or 'unknown'}"
             ),
         )
@@ -144,14 +147,14 @@ def check_dashboard_payload(payload: dict[str, Any], max_scan_age_minutes: int, 
     checks.append(
         HealthCheck(
             "Latest scan breadth",
-            result_cards >= min_result_cards,
-            f"result_cards={result_cards}; minimum={min_result_cards}",
+            received > 0 and received >= min_result_cards,
+            f"result_cards={received}; minimum={min_result_cards}",
         )
     )
     checks.append(
         HealthCheck(
             "Fake zero setup guard",
-            not ("completed: 0 results" in scan_status and "AUTH_FAILED" not in summary_text),
+            received > 0 or run_status == "AUTH_FAILED",
             f"scan_status={scan_status or 'unknown'}",
         )
     )
@@ -278,7 +281,16 @@ def parse_summary_value(summary_text: str, label: str) -> str:
     return ""
 
 
+def _result_count(value: object) -> int:
+    if type(value) is int:
+        return max(0, value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+        return int(value)
+    return 0
+
+
 def int_from_scan_status(scan_status: str) -> int:
+    scan_status = scan_status.lower()
     marker = "completed:"
     if marker not in scan_status:
         return 0
@@ -294,16 +306,9 @@ def timestamp_age_minutes(value: str) -> float | None:
         normalized = value.replace("Z", "+00:00")
         parsed = datetime.fromisoformat(normalized)
         now = datetime.now(timezone.utc)
-        if parsed.tzinfo is not None:
-            return max(0.0, (now - parsed.astimezone(timezone.utc)).total_seconds() / 60)
-        ages = [
-            (now - parsed.replace(tzinfo=timezone.utc)).total_seconds() / 60,
-            (now - parsed.replace(tzinfo=NEW_YORK_TZ).astimezone(timezone.utc)).total_seconds() / 60,
-        ]
-        non_negative = [age for age in ages if age >= 0]
-        if non_negative:
-            return min(non_negative)
-        return max(ages)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (now - parsed.astimezone(timezone.utc)).total_seconds() / 60)
     except Exception:
         return None
 

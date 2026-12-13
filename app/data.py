@@ -184,6 +184,7 @@ def _fetch_frame(ticker: str, interval: str, period: str, include_prepost: bool 
     if cached is not None:
         return cached
 
+    request_started_at = datetime.now(timezone.utc).isoformat()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         df = yf.Ticker(ticker).history(
@@ -211,6 +212,7 @@ def _fetch_frame(ticker: str, interval: str, period: str, include_prepost: bool 
 
     # Preserve provider retrieval time across cache hits; bar labels are not quote times.
     df.attrs["provider"] = "yfinance"
+    df.attrs["provider_request_started_at"] = request_started_at
     df.attrs["provider_fetched_at"] = datetime.now(timezone.utc).isoformat()
     _set_frame_cache(cache_key, df)
     return df.copy()

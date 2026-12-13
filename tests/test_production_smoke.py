@@ -372,3 +372,12 @@ def test_dashboard_snapshot_enrichment_overlays_synced_monitor_heartbeat(
     assert enriched["system_health"]["latest_monitor_status"] == "MONITOR_OK"
     assert enriched["system_health"]["latest_monitor_positions_checked"] == 4
     assert enriched["system_health"]["latest_monitor_event_count"] == 1
+
+
+def test_explicit_zero_overrides_legacy_ticker_fallback():
+    run = {"run_status": "COMPLETE", "tickers": ["AAA"], "scan_coverage": {"requested": 1}}
+    data = {"status": "ok", "latest_run": run}
+    assert "results=1" in validate_dashboard(data)
+    run["scan_coverage"]["received"] = 0
+    with pytest.raises(SmokeFailure, match="zero result"):
+        validate_dashboard(data)

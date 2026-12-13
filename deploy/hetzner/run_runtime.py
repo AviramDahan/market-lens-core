@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ if __package__:
     from .local_write_fence import (begin_monitor, begin_scanner, cancel_no_event_monitor,
                                     finish_local_write, recover_local_write, seal_monitor, seal_scanner)
     from .notify_ops import send_runtime_alert
+    from .staged_monitor import MonitorStage
     from .staged_scanner import ScannerStage, compact_failed_stage, prepare_stage, promote_stage
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -26,6 +28,7 @@ else:
     from deploy.hetzner.local_write_fence import (begin_monitor, begin_scanner, cancel_no_event_monitor,
                                                finish_local_write, recover_local_write, seal_monitor, seal_scanner)
     from notify_ops import send_runtime_alert
+    from deploy.hetzner.staged_monitor import MonitorStage
     from staged_scanner import ScannerStage, compact_failed_stage, prepare_stage, promote_stage
 
 try:
@@ -168,7 +171,7 @@ def require_live_preflight() -> None:
     check_disk_capacity()
 
 
-def worker(command: list[str], *, timeout: int, stage: ScannerStage | None = None) -> None:
+def worker(command: list[str], *, timeout: int, stage: ScannerStage | MonitorStage | None = None) -> None:
     container_name = f"market-lens-worker-{uuid.uuid4().hex[:12]}"
     compose_files = ["-f", str(COMPOSE)]
     env = None
@@ -303,6 +306,10 @@ def execute(kind: str) -> None:
     worker(["python", "deploy/hetzner/postprocess.py"], timeout=180)
     if checkpoints is not None:
         seal_monitor(checkpoints)
+    _persist_and_deliver(kind, heartbeat if kind == "monitor" else {})
+
+
+def _persist_and_deliver(kind: str, heartbeat: dict) -> None:
     persisted = persist(kind)
     if kind == "monitor" and heartbeat.get("event_count") and not persisted:
         raise RuntimeError("Monitor changed the portfolio but no persisted commit was produced")
@@ -458,6 +465,35 @@ def execute_staged_scanner() -> None:
     print("scanner completed and persisted")
 
 
+def execute_staged_monitor() -> None:
+    """The workers never mount the canonical tracker, even during postprocessing."""
+    with writer_lock(priority=True):
+        if not archive_enabled():
+            raise RuntimeError("Isolated monitor requires verified archive recovery")
+        writer_phase("PREFLIGHT")
+        require_live_preflight()
+        checkpoints = Checkpoints(REPO, STATE)
+        before = file_hash(TRACKER)
+        begin_monitor(checkpoints, output("git", "rev-parse", "HEAD"))
+        with tempfile.TemporaryDirectory(prefix="monitor-stage-", dir=STATE) as root:
+            stage = MonitorStage(Path(root), TRACKER)
+            writer_phase("POSITION_EVALUATION")
+            worker(["python", "agent/position_monitor.py"], timeout=840, stage=stage)
+            result = stage.read_result(before)
+            heartbeat, changed = result
+            if heartbeat["status"] == "MONITOR_DEGRADED":
+                report_runtime_alert("monitor", "MONITOR_DEGRADED")
+            if changed:
+                worker(["python", "deploy/hetzner/postprocess.py"], timeout=180, stage=stage)
+            writer_phase("PROMOTION")
+            stage.publish(REPO, STATE, TRACKER, before, result)
+            if not changed:
+                cancel_no_event_monitor(checkpoints, before)
+                return
+            seal_monitor(checkpoints)
+        _persist_and_deliver("monitor", heartbeat)
+
+
 def main() -> None:
     if fcntl is None:
         raise RuntimeError("The runtime writer requires Linux flock")
@@ -466,9 +502,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.kind == "scanner":
         execute_staged_scanner()
-    else:
+        return
+    isolation = os.getenv("MARKET_LENS_ISOLATE_MONITOR", "false")
+    if isolation == "true":
+        execute_staged_monitor()
+    elif isolation == "false":
         with writer_lock(priority=True):
             execute("monitor")
+    else:
+        raise RuntimeError("Invalid monitor isolation setting")
 
 
 def cli() -> int:
