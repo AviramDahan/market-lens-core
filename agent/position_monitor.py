@@ -1175,5 +1175,55 @@ def portable_path(path: Path) -> str:
         return path.as_posix()
 
 
+def _journal_shadow(path: Path) -> dict[str, Any]:
+    """Compare the two TP1 signals on an explicit snapshot, never a live run."""
+    from app.journal_evidence import EVENTS, LOG, JournalIndex, compare_open_rows
+
+    wb = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    try:
+        def values(sheet: str):
+            ws = wb[sheet]
+            # Do not lose rows when the XLSX producer supplied stale dimensions.
+            ws.reset_dimensions()
+            return ws.iter_rows(min_row=2, values_only=True)
+
+        missing = [name for name in (LOG, EVENTS) if name not in wb.sheetnames]
+        index = JournalIndex(
+            values(LOG) if LOG not in missing else (),
+            values(EVENTS) if EVENTS not in missing else (),
+        )
+        rows = compare_open_rows(index, values("Open Positions"), complete=not missing)
+        review = missing or index.unattributed or any(r["comparison"] != "AGREE" for r in rows)
+        return {
+            "mode": "JOURNAL_SHADOW", "read_only": True,
+            "status": "REVIEW" if review else "COMPARED",
+            "missing_journals": missing, "unattributed": index.unattributed, "rows": rows,
+        }
+    finally:
+        wb.close()
+
+
+def cli(argv: list[str]) -> None:
+    if not argv:
+        main()
+        return
+
+    import argparse
+
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--journal-shadow", type=Path, required=True, metavar="SNAPSHOT.xlsx",
+        help="Compare journal evidence with Notes, without running the monitor.",
+    )
+    args = parser.parse_args(argv)
+    try:
+        report = _journal_shadow(args.journal_shadow)
+    except Exception:
+        # Never fall through to the monitor or echo workbook content on failure.
+        print(json.dumps({"mode": "JOURNAL_SHADOW", "read_only": True, "status": "UNAVAILABLE"}))
+        raise SystemExit(2) from None
+    print(json.dumps(report, sort_keys=True))
+
+
 if __name__ == "__main__":
-    main()
+    cli(sys.argv[1:])

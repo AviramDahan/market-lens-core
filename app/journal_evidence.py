@@ -7,7 +7,7 @@ permission to sell. No backfill, financial repair, or workbook I/O occurs here.
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -210,3 +210,53 @@ class JournalIndex:
                 or sale.quantity != max(1, buy.quantity // 2)):
             return Evidence(State.CONFLICT, "tp1_mismatch", refs)
         return Evidence(State.MATCHED_TP1, "paired_journals", refs, event.triggered)
+
+
+def compare_open_rows(
+    index: JournalIndex, rows: Iterable[Row], *, complete: bool,
+) -> list[dict[str, Any]]:
+    """Observe per physical row, never collapse positions by symbol or infer a missing ID.
+
+    Only compare the legacy Notes indication with the journal evidence. The
+    result is not an execution decision, a balance, or a complete data audit.
+    """
+    lots = []
+    symbols: Counter[str] = Counter()
+    identities: Counter[str] = Counter()
+    for number, row in enumerate(rows, 2):
+        if all(value in (None, "") for value in row):
+            continue
+        cells = tuple(row[:18]) + (None,) * max(0, 18 - len(row))
+        ticker = _text(cells[0])
+        ids, error = _identities(None, cells[17])
+        identity = next(iter(ids), "")
+        if ticker:
+            symbols[ticker] += 1
+        if identity:
+            identities[identity] += 1
+        lots.append((number, cells, ticker, identity, error))
+
+    report = []
+    for number, cells, ticker, identity, error in lots:
+        if identities[identity] > 1 or symbols[ticker] > 1:
+            evidence = Evidence(State.CONFLICT, "duplicate_open_lot")
+        elif error or not identity:
+            evidence = Evidence(State.UNKNOWN, error or "missing_trade_id")
+        elif not complete:
+            evidence = Evidence(State.UNKNOWN, "missing_journal")
+        else:
+            evidence = index.for_open_lot(
+                trade_id=identity, ticker=ticker, entered_at=cells[1],
+                entry_price=cells[2], remaining_quantity=cells[4],
+            )
+        notes_partial = "partial" in str(cells[13] or "").lower()
+        comparison = "UNRESOLVED"
+        if evidence.state == State.MATCHED_TP1:
+            comparison = "AGREE" if notes_partial else "JOURNAL_ONLY"
+        elif evidence.state == State.BUY_ONLY:
+            comparison = "NOTES_ONLY" if notes_partial else "AGREE"
+        report.append({
+            "row": number, "state": evidence.state.value, "reason": evidence.reason,
+            "comparison": comparison, "evidence_rows": evidence.rows,
+        })
+    return report
