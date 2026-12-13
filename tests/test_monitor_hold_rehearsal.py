@@ -66,7 +66,7 @@ def saved(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Unexpected trading, provider or notification path")
 
-    for name in ("fetch_intraday_frame", "clear_notification_outbox", "apply_event",
+    for name in ("fetch_intraday_frame", "apply_event",
                  "send_position_event_notifications", "write_notification_outbox",
                  "write_monitor_heartbeat", "write_open_positions", "load_settings"):
         monkeypatch.setattr(monitor, name, forbidden)

@@ -76,7 +76,7 @@ def offline(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Detached transition reached a live or destructive path")
 
-    for name in ("fetch_intraday_frame", "load_settings", "clear_notification_outbox",
+    for name in ("fetch_intraday_frame", "load_settings",
                  "send_position_event_notifications", "write_notification_outbox",
                  "write_monitor_heartbeat", "write_open_positions"):
         monkeypatch.setattr(monitor, name, forbidden)

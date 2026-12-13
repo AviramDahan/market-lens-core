@@ -531,3 +531,41 @@ def test_monitor_rejects_stale_heartbeat(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="fresh heartbeat"):
         runtime.execute("monitor")
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_monitor_preflight_never_dispatches_a_prior_or_restored_batch(tmp_path, monkeypatch, restored):
+    # Same preflight as the regular runner, with a disposable backend and no Git, workers or transport.
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unresolved monitor delivery crossed a publication boundary")
+
+    monkeypatch.setenv("MARKET_LENS_HETZNER_WRITER_ENABLED", "true")
+    monkeypatch.setenv("MARKET_LENS_OLD_WRITERS_DISABLED", "true")
+    monkeypatch.setattr(runtime, "STATE", tmp_path)
+    monkeypatch.setattr(runtime, "TRACKER", tmp_path / "fixture.xlsx")
+    runtime.TRACKER.touch()
+    (tmp_path / "deployed_revision").write_text("fixture")
+    outbox = tmp_path / "outbox/monitor.json"
+    outbox.parent.mkdir()
+    content = json.dumps({"schema_version": 1, "delivery_state": "READY", "events": [{}]})
+    if not restored:
+        outbox.write_text(content)
+
+    class Backend:
+        root = tmp_path / "checkpoints"
+
+        def recover(self):
+            assert restored and not outbox.exists()
+            outbox.write_text(content)
+            return {}
+
+        receipts_changed = forbidden
+
+    monkeypatch.setattr(runtime, "archive_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "Checkpoints", lambda *_: Backend())
+    monkeypatch.setattr(runtime, "output", lambda *args: "same" if args[1] == "rev-parse" else "")
+    for name in ("run", "worker", "deliver", "persist_notification_receipts"):
+        monkeypatch.setattr(runtime, name, forbidden)
+    with pytest.raises(RuntimeError, match="manual reconciliation"):
+        runtime.require_live_preflight()
+    assert outbox.read_text() == content

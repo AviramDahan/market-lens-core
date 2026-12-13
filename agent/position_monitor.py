@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app import monitor_outbox
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
 from app.physical_holdings import (
     UnverifiedLayout, ledger_boundary, linked_partials, require_linked_partials, write_open_positions,
@@ -112,6 +113,11 @@ def main() -> None:
             wb.close()
         # Host wrappers must not promote or deliver anything from this run.
         raise SystemExit(2) from None
+    outbox = notification_outbox_path()
+    if outbox is not None and (outbox.exists() or outbox.is_symlink()):
+        wb.close()
+        print("::error::Outstanding monitor notification requires reconciliation.")
+        raise SystemExit(2)
     ensure_position_events_sheet(wb)
     last_event_times = read_last_event_times(wb, open_positions)
     results: list[MonitorResult] = []
@@ -183,14 +189,23 @@ def main() -> None:
                 f"kept {retention['rows_after']}."
             )
         try:
-            save_workbook_atomically(wb, settings.excel_path)
+            if events and outbox is not None:
+                def reserve(candidate: Path) -> None:
+                    write_notification_outbox(
+                        event_notifications, settings=settings, run_id=run_id,
+                        timestamp=timestamp, candidate=candidate,
+                    )
+
+                save_workbook_atomically(wb, settings.excel_path, before_replace=reserve)
+                monitor_outbox.release_saved(outbox, settings.excel_path)
+            else:
+                save_workbook_atomically(wb, settings.excel_path)
         finally:
             wb.close()
     else:
         wb.close()
 
     print(json.dumps(health, sort_keys=True))
-    clear_notification_outbox()
     write_monitor_heartbeat(
         settings,
         run_id=run_id,
@@ -199,13 +214,7 @@ def main() -> None:
         event_count=len(events),
     )
     if events:
-        if notification_outbox_path() is not None:
-            outbox = write_notification_outbox(
-                event_notifications,
-                settings=settings,
-                run_id=run_id,
-                timestamp=timestamp,
-            )
+        if outbox is not None:
             print(f"Notification outbox: {outbox}")
         else:
             send_position_event_notifications(
@@ -295,22 +304,13 @@ def notification_outbox_path() -> Path | None:
     return Path(raw_path) if raw_path else None
 
 
-def clear_notification_outbox() -> None:
-    path = notification_outbox_path()
-    if path is None:
-        return
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        raise RuntimeError(f"Could not clear stale monitor notification outbox: {path}") from exc
-
-
 def write_notification_outbox(
     event_notifications: list[tuple[dict[str, Any], PositionEvent]],
     *,
     settings: MonitorSettings,
     run_id: str,
     timestamp: str,
+    candidate: Path,
 ) -> Path:
     path = notification_outbox_path()
     if path is None:
@@ -325,10 +325,7 @@ def write_notification_outbox(
             for position, event in event_notifications
         ],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    monitor_outbox.create(path, payload, tracker=settings.excel_path, candidate=candidate)
     return path
 
 
@@ -365,9 +362,7 @@ def write_monitor_heartbeat(
 
 
 def send_notification_outbox(path: Path) -> list[Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("schema_version") != 1 or not isinstance(payload.get("events"), list):
-        raise ValueError("Unsupported monitor notification outbox schema.")
+    payload = monitor_outbox.claim(path)
     settings = MonitorSettings(
         excel_path=Path("."),
         run_dir=Path("."),
@@ -383,12 +378,18 @@ def send_notification_outbox(path: Path) -> list[Any]:
         if not isinstance(position, dict) or not isinstance(event_payload, dict):
             raise ValueError("Malformed monitor notification outbox event.")
         notifications.append((position, PositionEvent(**event_payload)))
-    return send_position_event_notifications(
+    outcomes = send_position_event_notifications(
         notifications,
         settings=settings,
         run_id=str(payload.get("run_id") or ""),
         timestamp=str(payload.get("timestamp") or ""),
     )
+    expected = len(notifications) + sum(
+        should_notify_stop_moved_to_entry(position, event) for position, event in notifications
+    )
+    if len(outcomes) == expected and all(outcome.sent or outcome.status == "duplicate" for outcome in outcomes):
+        monitor_outbox.acknowledge(path, payload["attempt_id"])
+    return outcomes
 
 
 def json_safe(value: Any) -> Any:
@@ -423,6 +424,7 @@ def send_position_event_notifications(
         outcome = send_telegram_notification(
             message,
             chart_ref=position.get("chart_url"),
+            retry_failed_photo=False,
             ticker=event.ticker,
             dashboard_url=settings.dashboard_url,
             dedupe_key=dedupe_key,

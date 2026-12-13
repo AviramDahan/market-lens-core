@@ -92,7 +92,7 @@ def test_mixed_rows_preview_only(isolated, monkeypatch, capsys, cell, value, hig
     wb.close()
     original = c.path.read_bytes()
     c.outbox.write_bytes(b"pending previous receipt")
-    for name in ("apply_event", "clear_notification_outbox", "write_notification_outbox",
+    for name in ("apply_event", "write_notification_outbox",
                  "write_open_positions", "write_summary", "save_workbook_atomically"):
         monkeypatch.setattr(monitor, name, forbidden)
     for _ in range(2):
@@ -138,6 +138,13 @@ def test_all_bad_fails_without_empty_success(isolated):
     assert not c.outbox.exists() and c.path.read_bytes() == before
 
 
+def fixture_receipt(path):
+    # Simulate an explicit, confirmed receipt between ordinary monitor runs.
+    record = monitor.monitor_outbox.claim(path)
+    monitor.monitor_outbox.acknowledge(path, record["attempt_id"])
+    assert not path.exists()
+
+
 def test_ordinary_monitor_saves_once_then_restarts_after_note_edit(isolated):
     c = isolated
     c.high = 111
@@ -151,6 +158,7 @@ def test_ordinary_monitor_saves_once_then_restarts_after_note_edit(isolated):
     book["Open Positions"]["N2"] = "manual edit"
     book.save(c.path)
     book.close()
+    fixture_receipt(c.outbox)
     c.clock.minute_now += 1
     monitor.cli([])
     assert not c.outbox.exists()
@@ -240,6 +248,7 @@ def test_monitor_keeps_survivor_and_exact_journals(
         assert log[20] == event[15] == "synthetic-2"
     finally:
         book.close()
+    fixture_receipt(c.outbox)
     c.clock.minute_now += 1
     monitor.cli([])
     assert not c.outbox.exists() and json.loads(c.heartbeat.read_text())["event_count"] == 0
@@ -332,13 +341,12 @@ def test_unsupported_layout_never_replaces_tracker_or_outbox(isolated, monkeypat
     book.save(c.path)
     book.close()
     before = c.path.read_bytes()
-    c.outbox.write_bytes(b"earlier receipt")
     for name in ("save_workbook_atomically", "write_summary", "write_notification_outbox"):
         monkeypatch.setattr(monitor, name, forbidden)
     with pytest.raises(SystemExit) as error:
         monitor.cli([])
     assert error.value.code == 2
-    assert c.path.read_bytes() == before and c.outbox.read_bytes() == b"earlier receipt"
+    assert c.path.read_bytes() == before and not c.outbox.exists()
     assert not c.heartbeat.exists() or json.loads(c.heartbeat.read_text())["event_count"] == 0
 
 
@@ -390,3 +398,151 @@ def test_incomplete_history_blocks_both_entry_points_before_quote_or_write(isola
     receipt = json.loads(c.heartbeat.read_text())
     assert receipt["failed_positions"] == [{"ticker": "ROW_2", "status": "UNRESOLVED_TP1"}]
     assert c.path.read_bytes() == before and not c.outbox.exists()
+
+
+@pytest.mark.parametrize("high", [106, 111, 121])
+def test_pending_batch_prevents_even_noop_save(isolated, high):
+    c = isolated
+    tracker(c.path, ["GOOD"])
+    c.high = high
+    c.outbox.write_bytes(b"prior unresolved notification")
+    original = c.path.read_bytes(), c.outbox.read_bytes(), c.outbox.stat().st_mtime_ns
+    with pytest.raises(SystemExit) as stopped:
+        monitor.cli([])
+    assert stopped.value.code == 2 and c.calls == [] and not c.heartbeat.exists()
+    assert (c.path.read_bytes(), c.outbox.read_bytes(), c.outbox.stat().st_mtime_ns) == original
+
+
+@pytest.mark.parametrize("after_replace", [True, False])
+def test_interrupted_commit_is_recoverable_but_never_replayed(isolated, monkeypatch, after_replace):
+    import os
+
+    c = isolated
+    box = monitor.monitor_outbox
+    tracker(c.path, ["GOOD"])
+    original = c.path.read_bytes()
+    replace = os.replace
+
+    def interrupt(*args):
+        assert json.loads(c.outbox.read_text())["delivery_state"] == "PREPARED"
+        raise OSError("interrupted at publication")
+
+    def stop_replace(source, target):
+        if target == c.path:
+            interrupt()
+        return replace(source, target)
+
+    with monkeypatch.context() as patch:
+        if after_replace:
+            patch.setattr(box, "release_saved", interrupt)
+        else:
+            patch.setattr(os, "replace", stop_replace)
+        with pytest.raises(OSError, match="interrupted at publication"):
+            monitor.cli([])
+
+    frozen = c.path.read_bytes(), c.outbox.read_bytes()
+    assert (frozen[0] != original) is after_replace
+    assert not c.heartbeat.exists()
+    payload = json.loads(frozen[1])
+    assert payload["schema_version"] == 2 and payload["delivery_state"] == "PREPARED"
+    assert payload["events"][0]["event"]["trade_id"] == "synthetic-2"
+    assert box.recovery_status(c.outbox, c.path) == ("SAVED_NOT_RELEASED" if after_replace else "NOT_APPLIED")
+    with pytest.raises(box.PendingNotification):
+        monitor.send_notification_outbox(c.outbox)
+    with pytest.raises(SystemExit) as stopped:
+        monitor.cli([])
+    assert stopped.value.code == 2 and c.calls == ["GOOD"]
+    assert (c.path.read_bytes(), c.outbox.read_bytes()) == frozen
+    book = load_workbook(c.path)
+    try:
+        assert monitor._hold_totals(book, 1000) == ((1040, 0, 0, 0) if after_replace else (800, 200, 20, 1))
+        assert book["Trade Log"].max_row == 2 + int(after_replace)
+        assert book["Position Events"].max_row == 1 + int(after_replace)
+    finally:
+        book.close()
+    unrelated = c.path.with_name("unrelated.xlsx")
+    unrelated.write_bytes(b"other tracker")
+    assert box.recovery_status(c.outbox, unrelated) == "REVIEW"
+    with pytest.raises(box.PendingNotification):
+        box.release_saved(c.outbox, unrelated)
+    if after_replace:
+        # Explicit offline reconciliation, never a side effect of a restart.
+        box.release_saved(c.outbox, c.path)
+        assert json.loads(c.outbox.read_text())["delivery_state"] == "READY"
+    with pytest.raises(box.PendingNotification):
+        box.release_saved(c.outbox, c.path)
+    if not after_replace:
+        assert c.outbox.read_bytes() == frozen[1]
+
+
+def test_late_pending_batch_cannot_be_replaced(isolated, monkeypatch):
+    c = isolated
+    tracker(c.path, ["GOOD"])
+    original = c.path.read_bytes()
+    create = monitor.monitor_outbox.create
+
+    def occupy(path, *args, **kwargs):
+        path.write_bytes(b"prior delivery")
+        create(path, *args, **kwargs)
+
+    monkeypatch.setattr(monitor.monitor_outbox, "create", occupy)
+    with pytest.raises(monitor.monitor_outbox.PendingNotification):
+        monitor.cli([])
+    assert c.path.read_bytes() == original and c.outbox.read_bytes() == b"prior delivery"
+    assert not c.heartbeat.exists()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "partial", "failed", "confirmed"])
+def test_delivery_fenced_before_transport_and_confirmed_as_one_batch(isolated, monkeypatch, outcome):
+    from agent import send_monitor_notifications as sender
+
+    c = isolated
+    c.high = 111
+    tracker(c.path, ["GOOD"])
+    monitor.cli([])
+    box = monitor.monitor_outbox
+    initial = c.path.read_bytes()
+    assert json.loads(c.outbox.read_text())["delivery_state"] == "READY"
+    calls = []
+
+    def fake_transport(notifications, **kwargs):
+        calls.append(len(notifications))
+        record = json.loads(c.outbox.read_text())
+        assert record["schema_version"] == 2 and record["delivery_state"] == "IN_FLIGHT"
+        with pytest.raises(box.PendingNotification):
+            box.acknowledge(c.outbox, "not-this-attempt")
+        with pytest.raises(box.PendingNotification):
+            box.claim(c.outbox)
+        if outcome == "timeout":
+            raise TimeoutError("lost response")
+        sent = SimpleNamespace(sent=True, status="sent")
+        if outcome == "partial":
+            return [sent]  # TP1 also expects the stop-to-entry confirmation.
+        return [sent, sent if outcome == "confirmed" else SimpleNamespace(sent=False, status="failed")]
+
+    monkeypatch.setattr(monitor, "send_position_event_notifications", fake_transport)
+    monkeypatch.setattr(sender.sys, "argv", ["send_monitor_notifications.py", str(c.outbox)])
+    if outcome == "confirmed":
+        sender.main()
+        assert not c.outbox.exists()
+        sender.main()
+    else:
+        with pytest.raises(TimeoutError if outcome == "timeout" else SystemExit):
+            sender.main()
+        unresolved = c.outbox.read_bytes()
+        with pytest.raises(box.PendingNotification):
+            sender.main()
+        with pytest.raises(SystemExit) as stopped:
+            monitor.cli([])
+        assert stopped.value.code == 2 and c.outbox.read_bytes() == unresolved
+        assert box.recovery_status(c.outbox, c.path) == "REVIEW"
+    assert calls == [1] and c.path.read_bytes() == initial
+
+
+def test_legacy_envelope_does_not_imply_never_sent(isolated):
+    c = isolated
+    c.outbox.write_text(json.dumps({"schema_version": 1, "events": [{}]}))
+    before = c.outbox.read_bytes()
+    with pytest.raises(monitor.monitor_outbox.PendingNotification):
+        monitor.send_notification_outbox(c.outbox)
+    assert c.outbox.read_bytes() == before

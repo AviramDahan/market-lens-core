@@ -23,10 +23,9 @@ def main() -> None:
         return
 
     outcomes = send_notification_outbox(args.outbox)
-    failed = [outcome for outcome in outcomes if outcome.status in {"failed", "not_configured"}]
-    if failed:
-        raise SystemExit("One or more post-persistence Telegram notifications failed.")
-    args.outbox.unlink(missing_ok=True)
+    if (args.outbox.exists() or not outcomes
+            or any(not outcome.sent and outcome.status != "duplicate" for outcome in outcomes)):
+        raise SystemExit("Unconfirmed monitor delivery; reconcile the in-flight batch before retry.")
     print(f"Processed {len(outcomes)} post-persistence Telegram notification action(s).")
 
 

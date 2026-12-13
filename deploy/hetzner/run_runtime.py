@@ -109,6 +109,14 @@ def check_disk_capacity() -> None:
         report_runtime_alert("scanner", "DISK_LOW")
 
 
+def refuse_pending_monitor() -> None:
+    # Even READY may have been restored from a pre-delivery checkpoint.
+    # Only the current run may dispatch its newly persisted monitor batch.
+    pending = STATE / "outbox" / "monitor.json"
+    if pending.exists() or pending.is_symlink():
+        raise RuntimeError("Monitor outbox requires manual reconciliation; do not resend")
+
+
 def require_live_preflight() -> None:
     if os.getenv("MARKET_LENS_HETZNER_WRITER_ENABLED") != "true":
         raise RuntimeError("Hetzner writer is disabled")
@@ -155,17 +163,18 @@ def require_live_preflight() -> None:
     )
     if changed_code:
         raise RuntimeError(f"Code changed since deployed image: {changed_code}")
+    refuse_pending_monitor()
     if archived:
         checkpoints = Checkpoints(REPO, STATE)
         recover_local_write(checkpoints, output("git", "rev-parse", "HEAD"))
         receipt = checkpoints.recover()
+        refuse_pending_monitor()
         if checkpoints.receipts_changed(receipt):
             persist_notification_receipts()
     elif status:
         persist_notification_receipts()
-    for kind in ("scanner", "monitor"):
-        if (STATE / "outbox" / f"{kind}.json").exists():
-            deliver(kind)
+    if (STATE / "outbox" / "scanner.json").exists():
+        deliver("scanner")
     if output("git", "status", "--porcelain", *status_args):
         raise RuntimeError("Runtime checkout has unpersisted changes after recovery")
     check_disk_capacity()

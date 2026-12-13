@@ -27,12 +27,13 @@ class TrackerDurabilityError(OSError):
     """The replacement is visible but not confirmed durable. Reconcile before retry."""
 
 
-def save_workbook_atomically(workbook: Any, tracker_path: Path) -> None:
+def save_workbook_atomically(workbook: Any, tracker_path: Path, *, before_replace=None) -> None:
     """Publish one file. The caller still owns serialization across writers."""
-    _publish_workbook(workbook, tracker_path)
+    _publish_workbook(workbook, tracker_path, before_replace=before_replace)
 
 
-def _publish_workbook(workbook: Any, tracker_path: Path, *, hard_limit: int | None = None) -> int:
+def _publish_workbook(workbook: Any, tracker_path: Path, *, hard_limit: int | None = None,
+                      before_replace=None) -> int:
     """Validate and sync a same-directory candidate before changing the visible tracker."""
     temporary_path = tracker_path.with_name(
         f".{tracker_path.stem}.{uuid.uuid4().hex}.tmp.xlsx"
@@ -52,6 +53,8 @@ def _publish_workbook(workbook: Any, tracker_path: Path, *, hard_limit: int | No
                 raise RuntimeError("Serialized tracker lacks workbook metadata")
         with temporary_path.open("r+b") as candidate:
             os.fsync(candidate.fileno())
+        if before_replace is not None:
+            before_replace(temporary_path)
         os.replace(temporary_path, tracker_path)
     except BaseException:
         temporary_path.unlink(missing_ok=True)
