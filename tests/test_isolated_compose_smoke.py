@@ -151,6 +151,84 @@ def isolated_compose(context, repo, state, private, database):
     return {"services": services, "networks": {"fixture": {"internal": True}}}
 
 
+# Test-only trace, separate from the unmodified smoke command. Keep the same
+# default browser, context and literal internal URL. Never dump request URLs,
+# proxy/environment values, cookies, full browser switches or response bodies.
+HEALTH_TRACE = r"""
+import json
+import os
+import urllib.request
+from importlib.metadata import version
+from urllib.parse import urlsplit
+from playwright.sync_api import Error, sync_playwright
+
+target = "http://web:8000/health"
+
+
+def endpoint(url):
+    parts = urlsplit(url)
+    if (parts.hostname, parts.port, parts.path) == ("web", 8000, "/health"):
+        return parts.scheme + "://web:8000/health"
+    return "other"
+
+
+def report(label, **values):
+    print("Health trace " + label + ": " + json.dumps(values, sort_keys=True), flush=True)
+
+
+def selected(headers):
+    keep = {"strict-transport-security", "non-authoritative-reason", "content-type",
+            "upgrade-insecure-requests", "location", "content-security-policy", "server"}
+    return {key.lower(): endpoint(value) if key.lower() == "location" else str(value)[:100]
+            for key, value in headers.items() if key.lower() in keep}
+
+
+def response(label, entry):
+    report(label, url=endpoint(entry["url"]), status=entry["status"],
+           protocol=entry.get("protocol"), headers=selected(entry.get("headers", {})))
+
+
+def request(entry):
+    if entry.get("type") != "Document":
+        return
+    if "redirectResponse" in entry:
+        response("redirect", entry["redirectResponse"])
+    item = entry["request"]
+    report("request", url=endpoint(item["url"]), headers=selected(item["headers"]),
+           method=item["method"], initiator=entry["initiator"]["type"])
+
+
+with urllib.request.urlopen(target, timeout=5) as result:
+    report("python", url=endpoint(result.geturl()), status=result.status,
+           headers=selected(result.headers), revision=json.load(result).get("revision"))
+
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(headless=True)
+    try:
+        page = browser.new_page()
+        session = page.context.new_cdp_session(page)
+        info = session.send("Browser.getVersion")
+        report("browser", product=info["product"], protocol=info["protocolVersion"],
+               engine=pw.chromium.name, playwright=version("playwright"),
+               contexts=len(browser.contexts), pages=len(page.context.pages),
+               proxy_present=any(os.getenv(key) for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                                                            "http_proxy", "https_proxy", "all_proxy")))
+        session.on("Network.requestWillBeSent", request)
+        session.on("Network.responseReceived", lambda event: response("response", event["response"])
+                   if event.get("type") == "Document" else None)
+        session.on("Network.loadingFailed", lambda event: report("failed", reason=event["errorText"])
+                   if event.get("type") == "Document" else None)
+        session.send("Network.enable")
+        try:
+            result = page.goto(target, timeout=15000)
+            report("navigation", url=endpoint(page.url), status=result.status if result else None)
+        except Error as exc:
+            report("navigation", url=endpoint(page.url), error=type(exc).__name__)
+    finally:
+        browser.close()
+"""
+
+
 def test_pinned_web_and_chromium_worker(tmp_path, capsys):
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_EVENT_NAME") != "pull_request"
             or os.getenv("GITHUB_BASE_REF") != "dot/compose-smoke-20261213"
@@ -205,8 +283,14 @@ def test_pinned_web_and_chromium_worker(tmp_path, capsys):
         assert set(web["NetworkSettings"]["Networks"]) == {network}
         assert not web["HostConfig"]["PortBindings"]
         assert web["Config"]["Labels"]["org.opencontainers.image.revision"] == REVISION
-        output = compose("run", "--rm", "--no-deps", "--pull", "never", "worker",
-                         "python", "deploy/hetzner/smoke_worker.py", timeout=100)
+        try:
+            output = compose("run", "--rm", "--no-deps", "--pull", "never", "worker",
+                             "python", "deploy/hetzner/smoke_worker.py", timeout=100)
+        finally:
+            trace = compose("run", "--rm", "--no-deps", "--pull", "never", "worker",
+                            "python", "-c", HEALTH_TRACE, timeout=55)
+            with capsys.disabled():
+                print(trace, flush=True)
         assert "Runtime worker Chromium and web connectivity OK" in output
         body = compose("exec", "-T", "web", "python", "-c",
                        "import urllib.request; print(urllib.request.urlopen("
