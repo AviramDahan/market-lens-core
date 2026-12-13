@@ -41,6 +41,8 @@ def invalid_holding_rows(rows: list[tuple[Any, ...]]) -> dict[int, str]:
             issues[i] = "INCOMPLETE_HOLDING"
         elif counts[symbols[i]] > 1:
             issues[i] = "DUPLICATE_TICKER"
+        elif row[8] != "OPEN" or symbols[i] == "CASH":
+            issues[i] = "UNMANAGED_ROW"
         elif not _valid_number(row[4], quantity=True):
             issues[i] = "INVALID_QUANTITY"
         elif any(not _valid_number(row[j], nonnegative=j not in (9, 10))

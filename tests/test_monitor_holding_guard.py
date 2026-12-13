@@ -163,3 +163,180 @@ def test_ordinary_monitor_saves_once_then_restarts_after_note_edit(isolated):
         assert scanner.read_open_positions(book)["GOOD"]["partial_taken"]
     finally:
         book.close()
+
+
+
+def decorate(book):
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Font, PatternFill
+
+    sheet = book["Open Positions"]
+    sheet["S3"] = "=SUM(L3:M3)"
+    sheet["T3"] = "private annotation"
+    sheet["T3"].comment = Comment("holder only", "fixture")
+    sheet["L3"].comment = Comment("managed field note", "fixture")
+    sheet["T3"].font = Font(name="Arial", bold=True)
+    sheet["L3"].number_format = '#,##0.000'
+    sheet["S3"].fill = PatternFill("solid", fgColor="FFABCDEF")
+    book["Settings"]["B4"] = "='Open Positions'!L3"
+
+
+def assert_decorated(book):
+    sheet = book["Open Positions"]
+    assert sheet["A3"].value == "KEEP"
+    assert sheet["S3"].value == "=SUM(L3:M3)"
+    assert sheet["T3"].value == "private annotation"
+    assert sheet["T3"].comment.text == "holder only"
+    assert sheet["L3"].comment.text == "managed field note"
+    assert sheet["T3"].font.name == "Arial" and sheet["T3"].font.bold
+    assert sheet["S3"].fill.fgColor.rgb == "FFABCDEF"
+    assert sheet["L3"].number_format == '#,##0.000'
+    assert book["Settings"]["B4"].value == "='Open Positions'!L3"
+
+
+@pytest.mark.parametrize("high,action,quantity,cash,exposure,count", [
+    (121, "TAKE_PROFIT", 2, 840, 200, 1),
+    (111, "TAKE_PARTIAL_PROFIT", 1, 710, 305, 2),
+])
+def test_monitor_keeps_survivor_and_exact_journals(
+    isolated, monkeypatch, high, action, quantity, cash, exposure, count,
+):
+    c = isolated
+    tracker(c.path, ["EXIT", "KEEP"])
+    book = load_workbook(c.path)
+    decorate(book)
+    book.save(c.path)
+    book.close()
+    c.high = high
+    original_fetch = monitor.fetch_intraday_frame
+
+    def fetch(ticker, **kwargs):
+        frame = original_fetch(ticker, **kwargs)
+        if ticker == "KEEP":
+            frame.iloc[0] = [100, 101, 99, 100]
+        return frame
+
+    monkeypatch.setattr(monitor, "fetch_intraday_frame", fetch)
+    monitor.cli([])
+    outbox = json.loads(c.outbox.read_text())["events"]
+    assert len(outbox) == 1 and outbox[0]["event"]["trade_id"] == "synthetic-2"
+    assert json.loads(c.heartbeat.read_text())["event_count"] == 1
+    book = load_workbook(c.path)
+    try:
+        assert_decorated(book)
+        sheet = book["Open Positions"]
+        assert sheet["L3"].value == 200 and sheet["E3"].value == 2
+        if count == 1:
+            assert all(cell.value is None for cell in sheet[2][:18])
+        else:
+            assert sheet["A2"].value == "EXIT" and sheet["E2"].value == 1
+        assert monitor._hold_totals(book, 1000) == (cash, exposure, 20, count)
+        assert tuple(book["Update Log"].values)[-1][5:9] == (cash, exposure, 20, count)
+        assert book["Trade Log"].max_row == 4 and book["Position Events"].max_row == 2
+        log, event = tuple(book["Trade Log"].values)[-1], tuple(book["Position Events"].values)[-1]
+        assert log[1] == event[3] == outbox[0]["event"]["action"] == action
+        assert log[5] == event[9] == quantity
+        assert log[10] == event[10] == outbox[0]["event"]["cash_in"] == cash - 600
+        assert log[20] == event[15] == "synthetic-2"
+    finally:
+        book.close()
+    c.clock.minute_now += 1
+    monitor.cli([])
+    assert not c.outbox.exists() and json.loads(c.heartbeat.read_text())["event_count"] == 0
+    again = load_workbook(c.path)
+    try:
+        assert_decorated(again)
+        assert monitor._hold_totals(again, 1000) == (cash, exposure, 20, count)
+        assert again["Trade Log"].max_row == 4 and again["Position Events"].max_row == 2
+    finally:
+        again.close()
+
+
+def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path):
+    c = isolated
+    tracker(c.path, ["EXIT", "KEEP"])
+    book = load_workbook(c.path)
+    decorate(book)
+    from app.strategy import StrategyDecision
+    boundary = scanner.ensure_agent_columns(book)
+    positions = scanner.read_open_positions(book)
+    exit_result = SimpleNamespace(ticker="EXIT", current_price=120, stop_loss=90, target_1=110,
+                                  target_2=120, chart_url="", selection_context="")
+    exit_decision = StrategyDecision("TAKE_PROFIT", "fixture", quantity=2, execution_price=120,
+                                     cash_in_ils=240)
+    scanner.capture_position_exit_plan(exit_decision.decision_json, positions["EXIT"])
+    scanner.apply_exit_decision(positions, exit_result, exit_decision, 1)
+    stamp = "2026-09-04T14:14:00Z"
+    scanner.append_trade_log_row(book, stamp, exit_result, exit_decision, 1, tmp_path / "test.png")
+    scanner.write_open_positions(book, positions, boundary=boundary)
+    scanner.save_workbook_atomically(book, c.path)
+    book.close()
+
+    book = load_workbook(c.path)
+    assert_decorated(book)
+    assert monitor._hold_totals(book, 1000) == (840, 200, 20, 1)
+    boundary = scanner.ensure_agent_columns(book)
+    positions = scanner.read_open_positions(book)
+    stamp = "2026-09-04T14:16:00Z"
+    result = SimpleNamespace(ticker="EXIT", current_price=100, stop_loss=90, target_1=110,
+                             target_2=120, chart_url="", selection_context="")
+    buy = StrategyDecision("BUY_SIMULATED", "reopened", quantity=2, cash_out_ils=200, risk_ils=20,
+                           execution_price=100, decision_json={"trade_id": "fresh-identity"})
+    positions["EXIT"] = scanner.position_from_buy(result, buy, 1, stamp, tmp_path / "test.png")
+    scanner.append_trade_log_row(book, stamp, result, buy, 1, tmp_path / "test.png")
+    scanner.write_open_positions(book, positions, boundary=boundary)
+    scanner.save_workbook_atomically(book, c.path)
+    book.close()
+    book = load_workbook(c.path)
+    try:
+        assert_decorated(book)
+        assert not book["Open Positions"]["A2"].value
+        assert book["Open Positions"]["A4"].value == "EXIT"
+        assert json.loads(book["Open Positions"]["R4"].value)["trade_id"] == "fresh-identity"
+        assert not monitor.read_open_positions(book)["EXIT"]["partial_taken"]
+        assert monitor._hold_totals(book, 1000) == (640, 400, 40, 2)
+        assert book["Trade Log"].max_row == 5
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("issue", [
+    "unknown", "duplicate_id", "missing_buy", "bad_cash", "retired_extras",
+    "inactive", "cash_row", "merged", "managed_formula", "missing_holding",
+])
+def test_unsupported_layout_never_replaces_tracker_or_outbox(isolated, monkeypatch, issue):
+    c = isolated
+    tracker(c.path, ["EXIT", "KEEP"])
+    book = load_workbook(c.path)
+    sheet = book["Open Positions"]
+    if issue == "unknown":
+        sheet["R3"] = "{}"
+    elif issue == "duplicate_id":
+        sheet["R3"] = sheet["R2"].value
+    elif issue == "missing_buy":
+        book["Trade Log"].delete_rows(3)
+    elif issue == "bad_cash":
+        book["Trade Log"]["J3"] = 0
+    elif issue == "retired_extras":
+        sheet["S2"] = "=L2"
+    elif issue == "inactive":
+        sheet["I3"] = "CLOSED"
+    elif issue == "cash_row":
+        sheet["A3"] = "CASH"
+    elif issue == "merged":
+        sheet.merge_cells("S3:T3")
+    elif issue == "managed_formula":
+        sheet["N3"] = "=A3"
+    else:
+        sheet.delete_rows(3)
+    book.save(c.path)
+    book.close()
+    before = c.path.read_bytes()
+    c.outbox.write_bytes(b"earlier receipt")
+    for name in ("save_workbook_atomically", "write_summary", "write_notification_outbox"):
+        monkeypatch.setattr(monitor, name, forbidden)
+    with pytest.raises(SystemExit) as error:
+        monitor.cli([])
+    assert error.value.code == 2
+    assert c.path.read_bytes() == before and c.outbox.read_bytes() == b"earlier receipt"
+    assert not c.heartbeat.exists() or json.loads(c.heartbeat.read_text())["event_count"] == 0

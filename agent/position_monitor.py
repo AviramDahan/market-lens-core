@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
+from app.physical_holdings import UnverifiedLayout, ledger_boundary, write_open_positions
 from app.execution import EXECUTION_VERSION, position_metadata, sell_fill
 from app.data import fetch_intraday_frame
 from app.position_market_data import validated_position_frame
@@ -85,7 +86,7 @@ def main() -> None:
     timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     wb = load_workbook(settings.excel_path)
-    ensure_agent_columns(wb)
+    boundary = ensure_agent_columns(wb)
     ensure_position_events_sheet(wb)
 
     settings_values = read_settings(wb)
@@ -110,7 +111,6 @@ def main() -> None:
         # Host wrappers must not promote or deliver anything from this run.
         raise SystemExit(2) from None
     last_event_times = read_last_event_times(wb, open_positions)
-    clear_notification_outbox()
     results: list[MonitorResult] = []
     event_notifications: list[tuple[dict[str, Any], PositionEvent]] = []
 
@@ -124,8 +124,8 @@ def main() -> None:
         event_notifications.extend(notifications)
 
     health = classify_monitor_results(results)
-    print(json.dumps(health, sort_keys=True))
     if health["status"] == "MONITOR_FAILED":
+        print(json.dumps(health, sort_keys=True))
         # Nothing was evaluated successfully; do not persist a healthy-looking run.
         wb.close()
         raise SystemExit(1)
@@ -133,13 +133,6 @@ def main() -> None:
         print("::warning::Some positions could not be evaluated; valid events will still be saved.")
     events = [result.event for result in results if result.event]
     errors = [f"{result.ticker}: {result.error}" for result in results if result.error]
-    write_monitor_heartbeat(
-        settings,
-        run_id=run_id,
-        timestamp=timestamp,
-        health=health,
-        event_count=len(events),
-    )
     should_save = bool(events) or settings.save_noop
 
     summary_path = None
@@ -148,7 +141,12 @@ def main() -> None:
             for result in results:
                 if not result.event and result.current_price > 0 and result.ticker in open_positions:
                     refresh_position(open_positions[result.ticker], result.current_price, currency_rate)
-        write_open_positions(wb, open_positions)
+        try:
+            write_open_positions(wb, open_positions, boundary=boundary, monitor=True)
+        except (UnsafeHoldings, UnverifiedLayout):
+            wb.close()
+            print("::error::Unverified holdings; no workbook or outbox changes.")
+            raise SystemExit(2) from None
         cash = compute_cash(wb, starting_capital)
         exposure = sum(float(pos.get("exposure_ils") or 0) for pos in open_positions.values())
         open_risk = sum(float(pos.get("risk_ils") or 0) for pos in open_positions.values())
@@ -181,23 +179,38 @@ def main() -> None:
                 f"removed {retention['rows_removed']} old rows; "
                 f"kept {retention['rows_after']}."
             )
-        save_workbook_atomically(wb, settings.excel_path)
-        if events:
-            if notification_outbox_path() is not None:
-                outbox = write_notification_outbox(
-                    event_notifications,
-                    settings=settings,
-                    run_id=run_id,
-                    timestamp=timestamp,
-                )
-                print(f"Notification outbox: {outbox}")
-            else:
-                send_position_event_notifications(
-                    event_notifications,
-                    settings=settings,
-                    run_id=run_id,
-                    timestamp=timestamp,
-                )
+        try:
+            save_workbook_atomically(wb, settings.excel_path)
+        finally:
+            wb.close()
+    else:
+        wb.close()
+
+    print(json.dumps(health, sort_keys=True))
+    clear_notification_outbox()
+    write_monitor_heartbeat(
+        settings,
+        run_id=run_id,
+        timestamp=timestamp,
+        health=health,
+        event_count=len(events),
+    )
+    if events:
+        if notification_outbox_path() is not None:
+            outbox = write_notification_outbox(
+                event_notifications,
+                settings=settings,
+                run_id=run_id,
+                timestamp=timestamp,
+            )
+            print(f"Notification outbox: {outbox}")
+        else:
+            send_position_event_notifications(
+                event_notifications,
+                settings=settings,
+                run_id=run_id,
+                timestamp=timestamp,
+            )
 
     if events:
         print(f"Position monitor completed with {len(events)} event(s).")
@@ -932,36 +945,7 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
     return positions
 
 
-def write_open_positions(wb: Any, positions: dict[str, dict[str, Any]]) -> None:
-    ws = wb["Open Positions"]
-    if ws.max_row > 1:
-        ws.delete_rows(2, ws.max_row - 1)
-    for row_idx, position in enumerate(positions.values(), start=2):
-        values = [
-            position["ticker"],
-            position["entry_date"],
-            position["entry_price"],
-            position["current_price"],
-            position["quantity"],
-            position["stop_loss"],
-            position["target_1"],
-            position["target_2"],
-            position["status"],
-            position["unrealized_usd"],
-            position["unrealized_ils"],
-            position["exposure_ils"],
-            position["risk_ils"],
-            position.get("notes", ""),
-            position.get("screenshot", ""),
-            position.get("chart_url", ""),
-            position.get("selection_context", ""),
-            position.get("decision_json", ""),
-        ]
-        for col_idx, value in enumerate(values, start=1):
-            ws.cell(row_idx, col_idx, value)
-
-
-def ensure_agent_columns(wb: Any) -> None:
+def ensure_agent_columns(wb: Any) -> tuple[int, int]:
     headers = {
         "Trade Log": {
             18: "Chart URL",
@@ -992,6 +976,7 @@ def ensure_agent_columns(wb: Any) -> None:
         ws = wb[sheet_name]
         for col_idx, header in sheet_headers.items():
             ws.cell(1, col_idx, header)
+    return ledger_boundary(wb)
 
 
 def ensure_position_events_sheet(wb: Any) -> None:

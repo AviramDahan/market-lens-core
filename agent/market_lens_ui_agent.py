@@ -28,6 +28,7 @@ from app.agent_dashboard import compute_cash as dashboard_compute_cash
 from app.agent_dashboard import read_trade_analytics as dashboard_read_trade_analytics
 from app.agent_risk import build_agent_run_context, evaluate_agent_candidate
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
+from app.physical_holdings import UnverifiedLayout, ledger_boundary, write_open_positions
 from app.trading_clock import session_status
 from app.performance_summary import write_performance_summaries
 from app.policy_evidence import write_policy_manifest
@@ -124,7 +125,6 @@ class ChartRetentionSettings:
 def main() -> None:
     settings = load_settings()
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    clear_buy_notification_outbox()
     log(f"Agent run started: {run_id}")
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
@@ -1248,7 +1248,7 @@ def update_workbook(
     phase_started = time.monotonic()
     wb = load_workbook(settings.excel_path)
     try:
-        ensure_agent_columns(wb)
+        boundary = ensure_agent_columns(wb)
     except UnsafeHoldings:
         wb.close()
         raise
@@ -1472,7 +1472,11 @@ def update_workbook(
     mark_runtime_phase(workbook_phase_seconds, "outcome_backfill_seconds", phase_started)
 
     phase_started = time.monotonic()
-    write_open_positions(wb, open_positions)
+    try:
+        write_open_positions(wb, open_positions, boundary=boundary)
+    except (UnsafeHoldings, UnverifiedLayout):
+        wb.close()
+        raise
     write_decision_jsonl(decision_path, decision_records)
     try:
         experiment_path = RUN_DIR / "experiments" / "weak_sector_override_v1_observations.jsonl"
@@ -1568,6 +1572,7 @@ def update_workbook(
         errors.append(f"PERFORMANCE_SUMMARY_FAILED: {exc}")
     mark_runtime_phase(workbook_phase_seconds, "performance_summary_seconds", phase_started)
     phase_started = time.monotonic()
+    clear_buy_notification_outbox()
     outbox_path = buy_notification_outbox_path()
     if outbox_path is not None:
         write_buy_notification_outbox(
@@ -2008,7 +2013,7 @@ def read_settings(wb: Any) -> dict[str, Any]:
     return values
 
 
-def ensure_agent_columns(wb: Any) -> None:
+def ensure_agent_columns(wb: Any) -> tuple[int, int]:
     headers = {
         "Setup Watchlist": {
             16: "Chart URL",
@@ -2052,6 +2057,7 @@ def ensure_agent_columns(wb: Any) -> None:
     invalid = invalid_holding_rows(rows)
     if invalid:
         raise UnsafeHoldings(invalid, {})
+    return ledger_boundary(wb)
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
@@ -2624,21 +2630,6 @@ def unique_text_values(*values: Any) -> list[str]:
             if text and text not in output:
                 output.append(text)
     return output
-
-
-def write_open_positions(wb: Any, positions: dict[str, dict[str, Any]]) -> None:
-    ws = wb["Open Positions"]
-    if ws.max_row > 1:
-        ws.delete_rows(2, ws.max_row - 1)
-    for row_idx, pos in enumerate(positions.values(), start=2):
-        values = [
-            pos["ticker"], pos["entry_date"], pos["entry_price"], pos["current_price"], pos["quantity"],
-            pos["stop_loss"], pos["target_1"], pos["target_2"], pos["status"], pos["unrealized_usd"],
-            pos["unrealized_ils"], pos["exposure_ils"], pos["risk_ils"], pos.get("notes", ""), pos.get("screenshot", ""),
-            pos.get("chart_url", ""), pos.get("selection_context", ""), pos.get("decision_json", ""),
-        ]
-        for col_idx, value in enumerate(values, start=1):
-            ws.cell(row_idx, col_idx, value)
 
 
 def decision_json_text(decision: Decision) -> str:
