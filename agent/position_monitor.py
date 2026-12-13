@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.holding_guard import UnsafeHoldings, invalid_holding_rows
 from app.execution import EXECUTION_VERSION, position_metadata, sell_fill
 from app.data import fetch_intraday_frame
 from app.position_market_data import validated_position_frame
@@ -82,7 +83,6 @@ def main() -> None:
     settings = load_settings()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    clear_notification_outbox()
 
     wb = load_workbook(settings.excel_path)
     ensure_agent_columns(wb)
@@ -97,8 +97,20 @@ def main() -> None:
         or 100_000
     )
 
-    open_positions = read_open_positions(wb)
+    try:
+        open_positions = read_open_positions(wb)
+    except UnsafeHoldings as blocked:
+        try:
+            _preview_blocked_holdings(
+                wb, blocked, settings=settings, currency_rate=currency_rate,
+                run_id=run_id, timestamp=timestamp,
+            )
+        finally:
+            wb.close()
+        # Host wrappers must not promote or deliver anything from this run.
+        raise SystemExit(2) from None
     last_event_times = read_last_event_times(wb, open_positions)
+    clear_notification_outbox()
     results: list[MonitorResult] = []
     event_notifications: list[tuple[dict[str, Any], PositionEvent]] = []
 
@@ -195,6 +207,36 @@ def main() -> None:
         print("Position monitor completed with no portfolio events.")
     if summary_path:
         print(f"Summary: {summary_path}")
+
+
+def _preview_blocked_holdings(
+    wb: Any, blocked: UnsafeHoldings, *, settings: MonitorSettings, currency_rate: float,
+    run_id: str, timestamp: str,
+) -> None:
+    """Check healthy lots for visibility only. No apply, journal, outbox or save."""
+    positions = blocked.eligible
+    cursors = read_last_event_times(wb, positions)
+    results = [MonitorResult(f"ROW_{row}", reason, 0.0, error="Invalid holding")
+               for row, reason in blocked.issues.items()]
+    observed = parse_timestamp(timestamp)
+    for ticker, position in positions.items():
+        try:
+            result = monitor_position(
+                position, settings=settings, since=cursors.get(ticker),
+                currency_rate=currency_rate, as_of=observed,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            result = MonitorResult(ticker, "DATA_ERROR", 0.0, error="Cannot preview holding")
+        results.append(result)
+    health = classify_monitor_results(results)
+    health.update({
+        "persistence_status": "BLOCKED_INVALID_HOLDINGS",
+        "invalid_rows": sorted(blocked.issues),
+        "deferred_event_count": sum(result.event is not None for result in results),
+    })
+    print(json.dumps(health, sort_keys=True))
+    print("::warning::Invalid holdings; preview only. No portfolio changes or notifications.")
+    write_monitor_heartbeat(settings, run_id=run_id, timestamp=timestamp, health=health, event_count=0)
 
 
 def classify_monitor_results(results: list[MonitorResult]) -> dict[str, Any]:
@@ -296,6 +338,9 @@ def write_monitor_heartbeat(
         "failed_positions": health.get("failed_positions") or [],
         "event_count": int(event_count),
     }
+    for key in ("persistence_status", "invalid_rows", "deferred_event_count"):
+        if key in health:
+            payload[key] = health[key]
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -855,10 +900,11 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
     from app.journal_evidence import confirmed_partial_rows
 
     rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
+    invalid = invalid_holding_rows(rows)
     confirmed = confirmed_partial_rows(wb, rows)
     positions = {}
     for number, row in enumerate(rows, 2):
-        if not row[0]:
+        if number in invalid or not row[0]:
             continue
         positions[str(row[0]).upper()] = {
             "ticker": str(row[0]).upper(),
@@ -881,6 +927,8 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
             "decision_json": str(row[17] or ""),
             "partial_taken": number in confirmed or "partial" in str(row[13] or "").lower(),
         }
+    if invalid:
+        raise UnsafeHoldings(invalid, positions)
     return positions
 
 

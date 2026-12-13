@@ -1247,6 +1247,13 @@ def update_workbook(
     phase_started = time.monotonic()
     wb = load_workbook(settings.excel_path)
     ensure_agent_columns(wb)
+    # This writer also rebuilds the complete sheet. Never feed it a subset.
+    from app.holding_guard import UnsafeHoldings, invalid_holding_rows
+
+    invalid = invalid_holding_rows(list(wb["Open Positions"].iter_rows(min_row=2, values_only=True)))
+    if invalid:
+        wb.close()
+        raise UnsafeHoldings(invalid, {})
     settings_values = read_settings(wb)
     mark_runtime_phase(workbook_phase_seconds, "load_and_schema_seconds", phase_started)
     currency = str(settings_values.get("budget_currency") or "USD").upper()

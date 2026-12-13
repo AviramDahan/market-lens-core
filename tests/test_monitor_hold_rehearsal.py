@@ -91,15 +91,16 @@ def run(path, frames, capsys):
 
 
 @pytest.mark.parametrize("rate", [1, 3.7])
-def test_mixed_hold_uses_physical_totals_and_legacy_projection_loses_a_lot(
+def test_mixed_hold_uses_physical_totals_and_duplicate_rows_block_normal_rewrite(
     tmp_path, capsys, saved, rate,
 ):
     path = snapshot(tmp_path, rate=rate)
     before = openpyxl.load_workbook(path)
-    # The current ticker-keyed writer sees only three of four rows.
-    projected = monitor.read_open_positions(before)
-    assert len(projected) == 3
-    assert sum(item["exposure_ils"] for item in projected.values()) == 1300 * rate
+    # A lossy ticker-keyed projection must no longer reach the writer.
+    with pytest.raises(monitor.UnsafeHoldings) as error:
+        monitor.read_open_positions(before)
+    assert error.value.issues == {3: "DUPLICATE_TICKER", 4: "DUPLICATE_TICKER"}
+    assert set(error.value.eligible) == {"BAD", "GOOD"}
     assert monitor._hold_totals(before, 10000 * rate) == (8220 * rate, 1800 * rate, 75 * rate, 4)
     original = {name: tuple(before[name].values) for name in (OPEN, TRADE, EVENTS)}
     before.close()
