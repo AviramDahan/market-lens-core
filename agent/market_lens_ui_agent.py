@@ -28,7 +28,9 @@ from app.agent_dashboard import compute_cash as dashboard_compute_cash
 from app.agent_dashboard import read_trade_analytics as dashboard_read_trade_analytics
 from app.agent_risk import build_agent_run_context, evaluate_agent_candidate
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
-from app.physical_holdings import UnverifiedLayout, ledger_boundary, write_open_positions
+from app.physical_holdings import (
+    UnverifiedLayout, ledger_boundary, linked_partials, require_linked_partials, write_open_positions,
+)
 from app.trading_clock import session_status
 from app.performance_summary import write_performance_summaries
 from app.policy_evidence import write_policy_manifest
@@ -1249,6 +1251,8 @@ def update_workbook(
     wb = load_workbook(settings.excel_path)
     try:
         boundary = ensure_agent_columns(wb)
+        open_positions = read_open_positions(wb)
+        require_linked_partials(open_positions)
     except UnsafeHoldings:
         wb.close()
         raise
@@ -1285,7 +1289,6 @@ def update_workbook(
     )
     recent_stop_events = ledger_state["recent_stop_events"]
     neutral_pilot_buys_today = ledger_state["neutral_pilot_buys_today"]
-    open_positions = read_open_positions(wb)
     cash = ledger_state["cash"]
     mark_runtime_phase(workbook_phase_seconds, "portfolio_state_seconds", phase_started)
     exposure = sum(pos["exposure_ils"] for pos in open_positions.values())
@@ -2061,10 +2064,8 @@ def ensure_agent_columns(wb: Any) -> tuple[int, int]:
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
-    from app.journal_evidence import confirmed_partial_rows
-
     rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
-    confirmed = confirmed_partial_rows(wb, rows)
+    partials = linked_partials(wb, rows)
     positions = {}
     for number, row in enumerate(rows, 2):
         if not row[0]:
@@ -2088,7 +2089,8 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
             "chart_url": str(row[15] or ""),
             "selection_context": str(row[16] or ""),
             "decision_json": str(row[17] or ""),
-            "partial_taken": number in confirmed or "partial" in str(row[13] or "").lower(),
+            "partial_taken": partials.get(number),
+            **({} if number in partials else {"_unresolved_tp1_row": number}),
         }
     return positions
 

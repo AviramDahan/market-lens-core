@@ -340,3 +340,53 @@ def test_unsupported_layout_never_replaces_tracker_or_outbox(isolated, monkeypat
     assert error.value.code == 2
     assert c.path.read_bytes() == before and c.outbox.read_bytes() == b"earlier receipt"
     assert not c.heartbeat.exists() or json.loads(c.heartbeat.read_text())["event_count"] == 0
+
+
+@pytest.mark.parametrize("notes", ["partial", "Not a partial", "PARTIAL from a previous trade"])
+def test_verified_buy_overrides_free_text_then_paired_exit_survives_edit(isolated, notes):
+    c = isolated
+    c.high = 111
+    tracker(c.path, ["GOOD"])
+    book = load_workbook(c.path)
+    book["Open Positions"]["N2"] = notes
+    for reader in (monitor, scanner):
+        assert reader.read_open_positions(book)["GOOD"]["partial_taken"] is False
+    book.save(c.path)
+    book.close()
+    monitor.cli([])
+    assert len(json.loads(c.outbox.read_text())["events"]) == 1
+    book = load_workbook(c.path)
+    book["Open Positions"]["N2"] = "edited"
+    assert monitor.compute_cash(book, 1000) == 910
+    for reader in (monitor, scanner):
+        assert reader.read_open_positions(book)["GOOD"]["partial_taken"] is True
+    book.close()
+
+
+@pytest.mark.parametrize("issue", ["missing_sheet", "missing_id", "unpaired", "bad_cash"])
+def test_incomplete_history_blocks_both_entry_points_before_quote_or_write(isolated, monkeypatch, issue):
+    c = isolated
+    tracker(c.path, ["GOOD"])
+    book = load_workbook(c.path)
+    if issue == "missing_sheet":
+        del book["Position Events"]
+    elif issue == "missing_id":
+        book["Open Positions"]["R2"] = "{}"
+    elif issue == "bad_cash":
+        book["Trade Log"]["J2"] = 0
+    else:
+        book["Position Events"].append([ENTRY, "older", "GOOD", "TAKE_PARTIAL_PROFIT",
+                                        ENTRY, 110, 111, 105, 110, 1, 110, 90, 110, 120, "", "synthetic-2"])
+    book.save(c.path)
+    book.close()
+    before = c.path.read_bytes()
+    monkeypatch.setattr(scanner, "base_universe", forbidden)
+    with pytest.raises(monitor.UnsafeHoldings):
+        scanner.update_workbook(settings=SimpleNamespace(excel_path=c.path), run_id="blocked", results=[],
+                                screenshot_path=c.path, summary_path=c.path, decision_path=c.path, errors=[])
+    with pytest.raises(SystemExit) as blocked:
+        monitor.cli([])
+    assert blocked.value.code == 2 and not c.calls
+    receipt = json.loads(c.heartbeat.read_text())
+    assert receipt["failed_positions"] == [{"ticker": "ROW_2", "status": "UNRESOLVED_TP1"}]
+    assert c.path.read_bytes() == before and not c.outbox.exists()

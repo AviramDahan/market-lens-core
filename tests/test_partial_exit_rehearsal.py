@@ -195,10 +195,14 @@ def test_failed_copy_discarded_before_clean_retry(monkeypatch, failure):
 def test_reopened_ticker_has_no_old_partial_or_cursor(tmp_path):
     saved = attempt(fixture()).snapshot
     book = openpyxl.load_workbook(BytesIO(saved))
+    # Close the first identity before the actual reentry.
+    closed = (START + timedelta(minutes=3)).isoformat()
+    book[LOG].append([closed, "TAKE_PROFIT", "AAA", None, 120, 3, 1, 0, 360, 0, 360]
+                     + [None] * 8 + ['{"trade_id":"lot-a"}', "lot-a"])
     next_entry = (START + timedelta(minutes=5)).isoformat()
     metadata = json.dumps({"trade_id": "lot-b", "position_size": 5})
     new = ["AAA", next_entry, 100, 100, 5, 95, 110, 120, "OPEN", 0, 0, 500, 25,
-           "new position", None, None, None, metadata]
+           "Partial comment inherited from old notes", None, None, None, metadata]
     for col, value in enumerate(new, 1):
         book[OPEN].cell(3, col).value = value
     book[LOG].append([next_entry, "BUY_SIMULATED", "AAA", 100, None, 5, 1, 500, 0, 500, 0]
@@ -207,7 +211,7 @@ def test_reopened_ticker_has_no_old_partial_or_cursor(tmp_path):
     try:
         for reader in (monitor, scanner):
             current = reader.read_open_positions(book)
-            assert not current["AAA"]["partial_taken"]
+            assert current["AAA"]["partial_taken"] is False
             assert "AAA" not in monitor.read_last_event_times(book, current)
         start = START + timedelta(minutes=6)
         event = monitor.monitor_position(
@@ -220,10 +224,13 @@ def test_reopened_ticker_has_no_old_partial_or_cursor(tmp_path):
         book.close()
 
 
-def test_missing_event_history_does_not_remove_legacy_protection():
+def test_missing_event_history_is_unknown_not_guessed_from_legacy_notes():
     book = openpyxl.load_workbook(BytesIO(fixture()))
     del book[EVENTS]
     book[OPEN]["N3"] = "Partial fill from an earlier workbook"
     for reader in (monitor, scanner):
-        assert reader.read_open_positions(book)["AAA"]["partial_taken"]
+        positions = reader.read_open_positions(book)
+        assert positions["AAA"]["partial_taken"] is None
+        with pytest.raises(monitor.UnsafeHoldings):
+            reader.require_linked_partials(positions)
     book.close()

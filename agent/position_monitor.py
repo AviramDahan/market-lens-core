@@ -17,7 +17,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
-from app.physical_holdings import UnverifiedLayout, ledger_boundary, write_open_positions
+from app.physical_holdings import (
+    UnverifiedLayout, ledger_boundary, linked_partials, require_linked_partials, write_open_positions,
+)
 from app.execution import EXECUTION_VERSION, position_metadata, sell_fill
 from app.data import fetch_intraday_frame
 from app.position_market_data import validated_position_frame
@@ -87,7 +89,6 @@ def main() -> None:
 
     wb = load_workbook(settings.excel_path)
     boundary = ensure_agent_columns(wb)
-    ensure_position_events_sheet(wb)
 
     settings_values = read_settings(wb)
     currency = str(settings_values.get("budget_currency") or "USD").upper()
@@ -100,6 +101,7 @@ def main() -> None:
 
     try:
         open_positions = read_open_positions(wb)
+        require_linked_partials(open_positions)
     except UnsafeHoldings as blocked:
         try:
             _preview_blocked_holdings(
@@ -110,6 +112,7 @@ def main() -> None:
             wb.close()
         # Host wrappers must not promote or deliver anything from this run.
         raise SystemExit(2) from None
+    ensure_position_events_sheet(wb)
     last_event_times = read_last_event_times(wb, open_positions)
     results: list[MonitorResult] = []
     event_notifications: list[tuple[dict[str, Any], PositionEvent]] = []
@@ -520,6 +523,8 @@ def monitor_position(
     as_of: datetime | None = None,
 ) -> MonitorResult:
     ticker = str(position.get("ticker") or "").upper()
+    if "_unresolved_tp1_row" in position:
+        return MonitorResult(ticker, "DATA_ERROR", 0.0, error="Unresolved TP1 history")
     entry_time = parse_timestamp(position.get("entry_date"))
     if entry_time is None:
         return MonitorResult(ticker=ticker, status="DATA_ERROR", current_price=0.0,
@@ -775,6 +780,7 @@ def apply_event(
     entry_time = parse_timestamp(position.get("entry_date"))
     triggered_at = parse_timestamp(event.triggered_at)
     if (entry_time is None or triggered_at is None or triggered_at < entry_time
+            or "_unresolved_tp1_row" in position
             or event.trade_id != position_trade_id(position)
             or event.ticker != position.get("ticker")
             or open_positions.get(event.ticker) is not position
@@ -910,11 +916,9 @@ def read_settings(wb: Any) -> dict[str, Any]:
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
-    from app.journal_evidence import confirmed_partial_rows
-
     rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
     invalid = invalid_holding_rows(rows)
-    confirmed = confirmed_partial_rows(wb, rows)
+    partials = linked_partials(wb, rows)
     positions = {}
     for number, row in enumerate(rows, 2):
         if number in invalid or not row[0]:
@@ -938,7 +942,8 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
             "chart_url": str(row[15] or ""),
             "selection_context": str(row[16] or ""),
             "decision_json": str(row[17] or ""),
-            "partial_taken": number in confirmed or "partial" in str(row[13] or "").lower(),
+            "partial_taken": partials.get(number),
+            **({} if number in partials else {"_unresolved_tp1_row": number}),
         }
     if invalid:
         raise UnsafeHoldings(invalid, positions)

@@ -12,7 +12,7 @@ from typing import Any
 
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
 from app.journal_evidence import (
-    BUY, EVENTS, LOG, TERMINAL, TP1, JournalIndex, State, _identities,
+    BUY, EVENTS, LOG, TERMINAL, TP1, JournalIndex, State, _identities, _quantity,
     compare_open_rows,
 )
 from app.workbook_retention import next_journal_row
@@ -78,6 +78,41 @@ def _ledger(rows, boundary):
         if number <= boundary:
             previous[trade] = quantities[trade]
     return +previous, +quantities
+
+
+def linked_partials(wb: Any, rows: list[tuple[Any, ...]]) -> dict[int, bool]:
+    """Return decisive TP1 state only. A missing key means blocked, not False.
+
+    A paired exact trade always vetoes replay. Only a complete journal and
+    consistent BUY quantity can establish a fresh TP1. Notes do neither.
+    """
+    if not rows or LOG not in wb.sheetnames or EVENTS not in wb.sheetnames:
+        return {}
+    trades = list(wb[LOG].iter_rows(min_row=2, values_only=True))
+    index = JournalIndex(trades, wb[EVENTS].iter_rows(min_row=2, values_only=True))
+    try:
+        _, current = _ledger(trades, len(trades) + 1)
+    except UnverifiedLayout:
+        current = {}
+    result = {}
+    for item in compare_open_rows(index, rows, complete=True):
+        number = item["row"]
+        if item["state"] == State.MATCHED_TP1.value:
+            result[number] = True
+        elif item["state"] == State.BUY_ONLY.value and not index.unattributed:
+            row = rows[number - 2]
+            if current.get(_identity(None, row[17])) == _quantity(row[4]):
+                result[number] = False
+    return result
+
+
+def require_linked_partials(positions: dict[str, dict[str, Any]]) -> None:
+    """A read-only snapshot can retain unresolved lots; writers cannot use them."""
+    issues = {p["_unresolved_tp1_row"]: "UNRESOLVED_TP1"
+              for p in positions.values() if "_unresolved_tp1_row" in p}
+    if issues:
+        raise UnsafeHoldings(issues, {s: p for s, p in positions.items()
+                                     if "_unresolved_tp1_row" not in p})
 
 
 def _indexed(rows, trade_rows, event_rows, quantities):
