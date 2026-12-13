@@ -19,8 +19,12 @@ class PendingNotification(RuntimeError):
 
 
 def digest(path: Path) -> str:
+    # The standalone host interpreter can predate hashlib.file_digest.
+    value = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(chunk)
+    return value.hexdigest()
 
 
 @contextmanager
@@ -73,7 +77,9 @@ def create(path: Path, payload: dict, *, tracker: Path, candidate: Path) -> None
         if path.exists():
             raise PendingNotification("Monitor outbox occupied; reconcile it first")
         before, after = digest(tracker), digest(candidate)
-        if before == after or not payload.get("events") or "attempt_id" in payload:
+        if (before == after or not payload.get("events") or "attempt_id" in payload
+                or payload.get("tracker_before", before) != before
+                or payload.get("tracker_after", after) != after):
             raise PendingNotification("Cannot bind this batch to a tracker transition")
         record = dict(payload, schema_version=2, delivery_state="PREPARED",
                       tracker_before=before, tracker_after=after)

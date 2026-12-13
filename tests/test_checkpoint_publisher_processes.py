@@ -501,7 +501,10 @@ def test_isolated_monitor_child_cannot_overwrite_a_new_lock_owner(tmp_path):
     _run_scenario(tmp_path, "--orphan-isolated")
 
 
-@pytest.mark.parametrize("mode", ["hold", "event", "bad_outbox", "bad_dashboard", "interrupted", "stale"])
+@pytest.mark.parametrize("mode", [
+    "hold", "event", "bad_outbox", "bad_dashboard", "interrupted", "stale",
+    "before_replace", "after_replace", "rollback", "changed_book", "claimed",
+])
 def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, monkeypatch, mode):
     from openpyxl import Workbook, load_workbook
     from agent import position_monitor as monitor
@@ -565,15 +568,18 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
             monkeypatch.setenv("MARKET_LENS_MONITOR_HEARTBEAT_PATH", str(stage.heartbeat))
             monkeypatch.setenv("MARKET_LENS_MONITOR_NOTIFICATION_OUTBOX", str(stage.outbox))
             monitor.main()
-            if mode == "bad_outbox":
+            if mode in {"bad_outbox", "claimed"}:
                 payload = json.loads(stage.outbox.read_text())
-                _write_json(stage.outbox, {**payload, "run_id": "old"})
+                patch = {"run_id": "old"} if mode == "bad_outbox" else {"attempt_id": "prior"}
+                _write_json(stage.outbox, {**payload, **patch})
             return
         assert command[-1] == "deploy/hetzner/postprocess.py"
         if mode == "interrupted":
             raise RuntimeError("interrupted after evaluation")
         monkeypatch.setattr(postprocess, "Path", lambda _: stage.root)
         postprocess.main()
+        if mode == "changed_book":
+            stage.book.write_bytes(stage.book.read_bytes() + b"postprocess changed candidate")
         if mode == "bad_dashboard":
             _write_json(stage.results / "dashboard_snapshot.json", {"status": "ok"})
         if mode == "stale":
@@ -595,20 +601,67 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
     monkeypatch.setattr(staged_monitor, "CONTAINER_HISTORY", repo / "agent_results")
     monkeypatch.setenv("MARKET_LENS_ISOLATE_MONITOR", "true")
     monkeypatch.setattr(sys, "argv", ["run_runtime.py", "monitor"])
+
+    class Interrupted(BaseException):
+        # A bounded process-death simulation: skip ordinary Exception rollback.
+        pass
+
+    canonical = state / "outbox/monitor.json"
+    replace = os.replace
+
+    def interrupted_replace(source, target, *args, **kwargs):
+        if target == tracker and mode in {"before_replace", "after_replace"}:
+            assert json.loads(canonical.read_text())["delivery_state"] == "PREPARED"
+            if mode == "after_replace":
+                replace(source, target, *args, **kwargs)
+            raise Interrupted("host publication interrupted")
+        if mode == "rollback" and Path(target).parent == repo / "agent_results/position_monitor":
+            assert tracker.read_bytes() != before
+            raise RuntimeError("summary publication failed")
+        return replace(source, target, *args, **kwargs)
+
+    interrupted = mode in {"before_replace", "after_replace"}
+    if interrupted or mode == "rollback":
+        monkeypatch.setattr(os, "replace", interrupted_replace)
     expected = {"event": "delivery deliberately withheld", "bad_outbox": "outbox differs",
+                "changed_book": "outbox differs", "claimed": "outbox differs",
+                "rollback": "summary publication failed",
                 "bad_dashboard": "dashboard identity", "interrupted": "interrupted after",
                 "stale": "baseline changed"}
     if mode == "hold":
         runtime.main()
         assert calls == ["agent/position_monitor.py"]
+    elif interrupted:
+        with pytest.raises(Interrupted, match="host publication interrupted"):
+            runtime.main()
     else:
         with pytest.raises(RuntimeError, match=expected[mode]):
             runtime.main()
     assert not list(state.glob("monitor-stage-*"))
     assert not (state / "monitor/latest_persisted.json").exists()
     assert (state / "monitor/latest_status.json").exists() == (mode in {"hold", "event"})
-    assert (state / "outbox/monitor.json").exists() == (mode == "event")
+    if interrupted or mode == "rollback":
+        assert (tracker.read_bytes() != before) == (mode == "after_replace")
+        evidence = canonical.read_bytes()
+        record = json.loads(evidence)
+        assert record["delivery_state"] == "PREPARED" and record["schema_version"] == 2
+        assert record["events"][0]["event"]["trade_id"] == "qa-1"
+        assert monitor.monitor_outbox.recovery_status(canonical, tracker) == (
+            "SAVED_NOT_RELEASED" if mode == "after_replace" else "NOT_APPLIED"
+        )
+        assert backend.receipt()["manifest"] == baseline["manifest"]
+        assert (backend.root / "local_write.json").exists()
+        with pytest.raises(RuntimeError, match="manual reconciliation"):
+            runtime.refuse_pending_monitor()
+        with pytest.raises(monitor.monitor_outbox.PendingNotification):
+            monitor.send_notification_outbox(canonical)
+        assert canonical.read_bytes() == evidence
+        return
+    assert canonical.exists() == (mode == "event")
     if mode == "event":
+        envelope = json.loads(canonical.read_text())
+        assert envelope["delivery_state"] == "READY"
+        assert envelope["tracker_after"] == hashlib.sha256(tracker.read_bytes()).hexdigest()
         assert calls == ["agent/position_monitor.py", "deploy/hetzner/postprocess.py"]
         assert not (backend.root / "local_write.json").exists()
         assert backend.receipt()["manifest"] != baseline["manifest"]

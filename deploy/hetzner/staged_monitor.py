@@ -6,6 +6,8 @@ import re
 import shutil
 from pathlib import Path
 
+from app import monitor_outbox
+
 from .host_archive import sha256, validate_outbox, validate_workbook_parser
 from .staged_scanner import CONTAINER_HISTORY, promote_files
 
@@ -43,6 +45,10 @@ class MonitorStage:
         return value
 
     def read_result(self, before: str) -> tuple[dict, bool]:
+        status, changed, _ = self._validated_result(before)
+        return status, changed
+
+    def _validated_result(self, before: str) -> tuple[dict, bool, dict | None]:
         status = self._json(self.heartbeat)
         count = status.get("event_count")
         if (status.get("schema_version") != 1
@@ -52,26 +58,31 @@ class MonitorStage:
                 or not isinstance(status.get("timestamp"), str) or not status["timestamp"]
                 or type(count) is not int or count < 0):
             raise RuntimeError("Invalid staged monitor heartbeat")
-        changed = sha256(self._file(self.book)) != before
+        after = sha256(self._file(self.book))
+        changed = after != before
+        payload = None
         if count:
             if not changed:
                 raise RuntimeError("Monitor event without a changed portfolio")
             payload = self._json(self.outbox)
             validate_outbox("monitor.json", payload)
-            if (payload.get("run_id") != status["run_id"].removeprefix("monitor_")
+            if (payload.get("delivery_state") != "READY" or "attempt_id" in payload
+                    or payload.get("tracker_before") != before or payload.get("tracker_after") != after
+                    or payload.get("run_id") != status["run_id"].removeprefix("monitor_")
                     or payload.get("timestamp") != status["timestamp"]
                     or len(payload["events"]) != count):
                 raise RuntimeError("Staged outbox differs from monitor heartbeat")
         elif self.outbox.exists() or self.outbox.is_symlink():
             raise RuntimeError("Unexpected staged monitor outbox")
-        return status, changed
+        return status, changed, payload
 
     def publish(self, repo: Path, state: Path, tracker: Path, before: str,
                 result: tuple[dict, bool]) -> None:
         """Only call after the private workers have returned successfully under writer.lock."""
-        if self.read_result(before) != result:
+        status, changed, payload = self._validated_result(before)
+        if (status, changed) != result:
             raise RuntimeError("Staged monitor outcome changed during postprocessing")
-        status, changed = result
+        outbox = state / "outbox/monitor.json"
         targets = []
         if changed:
             run_id = status["run_id"]
@@ -85,14 +96,21 @@ class MonitorStage:
                 raise RuntimeError("Staged monitor dashboard identity mismatch")
             validate_workbook_parser(self.book)
             targets.append((self.book, tracker))
-            if status["event_count"]:
-                targets.append((self.outbox, state / "outbox/monitor.json"))
             for source in (summary, diagnostics, dashboard):
                 targets.append((self._file(source), repo / "agent_results" / source.relative_to(self.results)))
         targets.append((self.heartbeat, state / "monitor/latest_status.json"))
-        for _, target in targets:
+        destinations = [target for _, target in targets]
+        if payload is not None:
+            destinations.append(outbox)
+        for target in destinations:
             if target.is_symlink() or target.resolve() != target.absolute():
                 raise RuntimeError("Unsafe monitor destination")
         if (list((state / "outbox").glob("*.json")) or sha256(tracker) != before):
             raise RuntimeError("Monitor baseline changed before promotion")
+        # A stage can disappear at any time. Keep a non-sendable reservation
+        # outside it through promotion, even if ordinary rollback succeeds.
+        if payload is not None:
+            monitor_outbox.create(outbox, payload, tracker=tracker, candidate=self.book)
         promote_files(self.root, targets)
+        if payload is not None:
+            monitor_outbox.release_saved(outbox, tracker)
