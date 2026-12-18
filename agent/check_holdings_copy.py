@@ -12,12 +12,47 @@ import warnings
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
+from xml.etree.ElementTree import iterparse
 from zipfile import ZipFile
 
 from app.holding_guard import invalid_holding_rows
 from app.journal_evidence import BUY, EVENTS, LOG, TP1, _utc
 from app.physical_holdings import OPEN, UnverifiedLayout, _identity, _indexed, _ledger
 from app.workbook_retention import DEFAULT_TRACKER_REWRITE_BYTES
+
+MAX_EXPANDED_BYTES = 256 * 1024**2
+MAX_GRID_CELLS = 2_000_000
+SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _grid_over_budget(archive):
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    # Count actual coordinates before the normal decoder creates cell objects.
+    # The optional worksheet dimension can be absent or understate the grid.
+    total = 0
+    for member in archive.infolist():
+        if not member.filename.startswith("xl/worksheets/") or not member.filename.endswith(".xml"):
+            continue
+        height, width, populated = 0, 0, 0
+        with archive.open(member) as stream:
+            stack = []
+            for event, element in iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    stack.append(element)
+                    continue
+                if element.tag == SHEET_NS + "c":
+                    y, x = coordinate_to_tuple(element.attrib["r"])
+                    height, width = max(height, y), max(width, x)
+                    populated += 1
+                    if total + max(height * width, populated) > MAX_GRID_CELLS:
+                        return True
+                stack.pop()
+                if stack:
+                    stack[-1].remove(element)
+                element.clear()
+        total += max(height * width, populated)
+    return False
 
 
 def _populated(rows):
@@ -87,8 +122,8 @@ def _check(book):
     missing = required - set(book.sheetnames)
     if missing:
         return {"MISSING_SHEETS": len(missing)}
-    if any(book[name].max_row * book[name].max_column > 2_000_000 for name in required):
-        return {"COPY_LIMIT": 1}
+    if sum(book[name].max_row * book[name].max_column for name in required) > MAX_GRID_CELLS:
+        return {"CELL_BUDGET": 1}
     ws = book[OPEN]
     if ws.tables or ws.merged_cells.ranges or ws.auto_filter.ref or ws.protection.sheet:
         return {"CUSTOM_LAYOUT": 1}
@@ -132,8 +167,10 @@ def inspect_copy(path):
     if len(data) >= DEFAULT_TRACKER_REWRITE_BYTES:
         return {"REWRITE_THRESHOLD": 1}
     with ZipFile(BytesIO(data)) as archive:
-        if sum(item.file_size for item in archive.infolist()) > 256 * 1024**2:
-            return {"COPY_LIMIT": 1}
+        if sum(item.file_size for item in archive.infolist()) > MAX_EXPANDED_BYTES:
+            return {"EXPANDED_BYTE_BUDGET": 1}
+        if _grid_over_budget(archive):
+            return {"CELL_BUDGET": 1}
     # Normal in-memory cells are required for hyperlinks and comments. Only
     # bytes are passed to the decoder: no writable path or workbook save.
     book = load_workbook(BytesIO(data), data_only=False, keep_links=False)

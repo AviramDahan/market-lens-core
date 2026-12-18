@@ -130,6 +130,33 @@ def test_offline_copy(tmp_path, monkeypatch, capsys, variant, blocker):
     assert snapshot() == before
 
 
+@pytest.mark.parametrize("limit,blocker", [
+    ("MAX_EXPANDED_BYTES", "EXPANDED_BYTE_BUDGET"),
+    ("MAX_GRID_CELLS", "CELL_BUDGET"),
+])
+def test_budget_blocks_before_normal_decode(tmp_path, monkeypatch, limit, blocker):
+    copy = fixture(tmp_path, "buy")
+    before = copy.read_bytes(), copy.stat().st_mtime_ns
+    monkeypatch.setattr(check, limit, 1)
+    monkeypatch.setattr("openpyxl.load_workbook", lambda *a, **k: pytest.fail("Decoded over budget"))
+    assert check.inspect_copy(copy) == {blocker: 1}
+    assert (copy.read_bytes(), copy.stat().st_mtime_ns) == before
+
+
+def test_sparse_grid_budget_does_not_trust_declared_dimension():
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("xl/worksheets/sheet1.xml",
+                         f'<worksheet xmlns="{check.SHEET_NS[1:-1]}">'
+                         '<dimension ref="A1"/><sheetData><row r="1048576">'
+                         '<c r="XFD1048576"/></row></sheetData></worksheet>')
+    with ZipFile(data) as archive:
+        assert check._grid_over_budget(archive)
+
+
 def test_no_implicit_input_and_no_raw_errors(tmp_path, monkeypatch, capsys):
     source = tmp_path / "private-fixture.xlsx"
     source.write_bytes(b"private invalid data")
