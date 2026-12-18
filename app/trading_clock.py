@@ -98,15 +98,41 @@ def bar_close_time(value, timeframe: str) -> datetime:
     return min(start + timedelta(minutes=minutes), bounds[1])
 
 
+def observation_horizon(frame: pd.DataFrame, now: datetime) -> datetime:
+    """Wall time cannot advance cached data or a request spanning close."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("Timezone-aware evaluation time required")
+    horizon = now.astimezone(timezone.utc)
+    for key in ("provider_request_started_at", "provider_fetched_at"):
+        if key not in frame.attrs:
+            continue  # Legacy frames may record neither or only retrieval time.
+        value = frame.attrs[key]
+        try:
+            if isinstance(value, str):
+                value = value[:-1] + "+00:00" if value.endswith("Z") else value
+                stamp = datetime.fromisoformat(value)
+            elif isinstance(value, datetime):
+                stamp = value
+            else:
+                raise ValueError("Missing provider timestamp")
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                raise ValueError("Missing provider timezone")
+            horizon = min(horizon, stamp.astimezone(timezone.utc))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid {key} observation time") from exc
+    return horizon
+
+
 def completed_frame(frame: pd.DataFrame, timeframe: str, now: datetime) -> pd.DataFrame:
     if now.tzinfo is None or not isinstance(frame.index, pd.DatetimeIndex):
         raise ValueError("Reliable candle and observation timestamps required")
     if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
         raise ValueError("Candle timestamps must be unique and chronological")
+    horizon = observation_horizon(frame, now)
     keep = []
     for stamp in frame.index:
         try:
-            keep.append(bar_close_time(stamp, timeframe) <= now)
+            keep.append(bar_close_time(stamp, timeframe) <= horizon)
         except ValueError:
             keep.append(False)
     return frame.loc[keep]

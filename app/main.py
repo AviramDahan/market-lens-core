@@ -25,12 +25,13 @@ from app.agent_dashboard import (
     compute_full_trade_performance,
     compute_realized_pnl,
     dashboard_section_payload,
-    enrich_latest_run_status,
     load_monitor_status,
     load_period_summary,
+    parse_selected_date_end,
     parse_timestamp,
     refresh_system_health_ages,
     sanitize_dashboard_media_urls,
+    scope_snapshot_candidates,
     to_float,
     with_position_calculations,
 )
@@ -204,8 +205,15 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
     positions = dashboard.get("open_positions") or []
     due = bool(positions) and bool(session_status().get("regular_session_open"))
     heartbeat = load_monitor_status(AGENT_RESULTS_DIR / "position_monitor")
-    checked = int(heartbeat.get("positions_checked") or 0)
-    failed = int(heartbeat.get("positions_failed") or 0)
+    def count(data: dict, key: str, *, default: int | None = 0) -> int | None:
+        value = data.get(key, default)
+        return value if type(value) is int and value >= 0 else None
+
+    raw_checked = count(heartbeat, "positions_checked")
+    raw_failed = count(heartbeat, "positions_failed")
+    raw_event_count = count(heartbeat, "event_count")
+    invalid_counts = None in (raw_checked, raw_failed, raw_event_count)
+    checked, failed, event_count = raw_checked or 0, raw_failed or 0, raw_event_count or 0
     heartbeat_at = parse_timestamp(heartbeat.get("timestamp"))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     age_seconds = max(0, (now - heartbeat_at).total_seconds()) if heartbeat else None
@@ -217,22 +225,29 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
         status = "NOT_OBSERVED"
     elif age_seconds is None or age_seconds > 150:
         status = "STALE"
-    elif heartbeat.get("status") != "MONITOR_OK" or failed:
+    elif heartbeat.get("status") != "MONITOR_OK" or failed or invalid_counts:
         status = "DEGRADED"
     elif checked < len(positions):
         status = "PARTIAL"
     else:
         status = "CURRENT"
 
-    event_count = int(heartbeat.get("event_count") or 0)
-    persistence = "NOT_TRIGGERED"
+    persistence = "PENDING" if raw_event_count is None else "NOT_TRIGGERED"
     if event_count:
         receipt_path = os.getenv("MARKET_LENS_HOST_MONITOR_PERSISTED_PATH", "")
         try:
             receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8")) if receipt_path else {}
         except (OSError, ValueError):
             receipt = {}
-        persistence = "CONFIRMED" if receipt.get("run_id") == heartbeat.get("run_id") else "PENDING"
+        run_id = heartbeat.get("run_id")
+        confirmed = (
+            isinstance(receipt, dict)
+            and isinstance(run_id, str) and bool(run_id.strip())
+            and receipt.get("run_id") == run_id
+            and receipt.get("status") == "PERSISTED_AND_DELIVERED"
+            and count(receipt, "event_count", default=None) == event_count
+        )
+        persistence = "CONFIRMED" if confirmed else "PENDING"
 
     notes = [note for note in health.get("notes") or [] if not str(note).startswith(
         ("Live monitor sensor:", "Active TP/SL sensor:", "Host position monitor:",
@@ -242,7 +257,8 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
         notes.append(f"Host position monitor: {status}; checked {checked}/{len(positions)} open positions.")
     if persistence == "PENDING":
         notes.append("Host position event has no confirmed persistence receipt yet.")
-    health["status"] = "attention" if notes else "ok"
+    if health.get("status", "ok") in {"ok", "attention"}:
+        health["status"] = "attention" if notes else "ok"
     health.update({
         "notes": notes,
         "latest_monitor_at": heartbeat_at.isoformat() if heartbeat else "",
@@ -269,6 +285,7 @@ def merge_host_monitor_health(dashboard: dict) -> bool:
 def enrich_agent_dashboard_snapshot(dashboard: dict) -> dict:
     """Backfill lightweight analytics when Render is serving an older snapshot."""
     dashboard = sanitize_dashboard_media_urls(dashboard, PROJECT_ROOT)
+    scope_snapshot_candidates(dashboard)
     latest_setups = dashboard.get("latest_setups") if isinstance(dashboard.get("latest_setups"), list) else []
     decision_diagnostics = dashboard.get("decision_diagnostics")
     diagnostic_drilldowns = (
@@ -338,9 +355,7 @@ def enrich_agent_dashboard_snapshot(dashboard: dict) -> dict:
     if "position_timeline" not in dashboard:
         dashboard["position_timeline"] = build_position_timeline(positions)
 
-    latest_run = dashboard.get("latest_run") if isinstance(dashboard.get("latest_run"), dict) else {}
-    latest_run = enrich_latest_run_status(latest_run)
-    dashboard["latest_run"] = latest_run
+    latest_run = dashboard["latest_run"]
     latest_dt = parse_timestamp(latest_run.get("timestamp"))
     summary_dir = AGENT_RESULTS_DIR / "summaries"
     if "daily_summary" not in dashboard:
@@ -616,6 +631,8 @@ async def get_agent_dashboard(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
 ) -> dict:
+    if date is not None and parse_selected_date_end(date) is None:
+        raise HTTPException(status_code=422, detail="Expected a valid date in YYYY-MM-DD format.")
     version = dashboard_refresh_version() if not date else ""
     dashboard = current_agent_dashboard() if not date else cached_agent_dashboard(date)
     if section:
@@ -649,7 +666,10 @@ async def create_agent_diagnostic_chart(
     diagnostic_key: str = Query(default="WATCH_READY", max_length=40),
     analysis_period: str = Query(default="6mo", pattern="^(3mo|6mo|1y|2y)$"),
     min_rr: float = Query(default=2.0, ge=0.1, le=10),
+    date: str | None = None,
 ) -> dict:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="History only supports saved charts.")
     normalized_ticker = ticker.upper().strip()
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", normalized_ticker):
         raise HTTPException(status_code=400, detail="Invalid ticker.")
@@ -1597,7 +1617,9 @@ def trigger_scan_force_enabled() -> bool:
 
 
 @app.get("/agent/tracker")
-async def get_agent_tracker() -> FileResponse:
+async def get_agent_tracker(date: str | None = None) -> FileResponse:
+    if date is not None:
+        raise HTTPException(status_code=404, detail="No historical workbook is available.")
     sync_agent_results_if_enabled(PROJECT_ROOT)
     tracker_path = AGENT_TRACKER_DIR / TRACKER_NAME
     if not tracker_path.exists():

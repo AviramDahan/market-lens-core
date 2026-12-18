@@ -27,6 +27,10 @@ from app.agent_dashboard import compute_realized_pnl as dashboard_compute_realiz
 from app.agent_dashboard import compute_cash as dashboard_compute_cash
 from app.agent_dashboard import read_trade_analytics as dashboard_read_trade_analytics
 from app.agent_risk import build_agent_run_context, evaluate_agent_candidate
+from app.holding_guard import UnsafeHoldings, invalid_holding_rows
+from app.physical_holdings import (
+    UnverifiedLayout, ledger_boundary, linked_partials, require_linked_partials, write_open_positions,
+)
 from app.trading_clock import session_status
 from app.performance_summary import write_performance_summaries
 from app.policy_evidence import write_policy_manifest
@@ -61,7 +65,11 @@ from app.weak_sector_override import (
     measure_sector_gate_counterfactual,
     persist_first_observations,
 )
-from app.workbook_retention import compact_setup_watchlist, save_workbook_atomically
+from app.workbook_retention import (
+    compact_setup_watchlist,
+    next_journal_row,
+    save_workbook_atomically,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,7 +127,6 @@ class ChartRetentionSettings:
 def main() -> None:
     settings = load_settings()
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    clear_buy_notification_outbox()
     log(f"Agent run started: {run_id}")
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
@@ -1242,7 +1249,13 @@ def update_workbook(
     workbook_phase_seconds: dict[str, float] = {}
     phase_started = time.monotonic()
     wb = load_workbook(settings.excel_path)
-    ensure_agent_columns(wb)
+    try:
+        boundary = ensure_agent_columns(wb)
+        open_positions = read_open_positions(wb)
+        require_linked_partials(open_positions)
+    except UnsafeHoldings:
+        wb.close()
+        raise
     settings_values = read_settings(wb)
     mark_runtime_phase(workbook_phase_seconds, "load_and_schema_seconds", phase_started)
     currency = str(settings_values.get("budget_currency") or "USD").upper()
@@ -1276,7 +1289,6 @@ def update_workbook(
     )
     recent_stop_events = ledger_state["recent_stop_events"]
     neutral_pilot_buys_today = ledger_state["neutral_pilot_buys_today"]
-    open_positions = read_open_positions(wb)
     cash = ledger_state["cash"]
     mark_runtime_phase(workbook_phase_seconds, "portfolio_state_seconds", phase_started)
     exposure = sum(pos["exposure_ils"] for pos in open_positions.values())
@@ -1463,7 +1475,11 @@ def update_workbook(
     mark_runtime_phase(workbook_phase_seconds, "outcome_backfill_seconds", phase_started)
 
     phase_started = time.monotonic()
-    write_open_positions(wb, open_positions)
+    try:
+        write_open_positions(wb, open_positions, boundary=boundary)
+    except (UnsafeHoldings, UnverifiedLayout):
+        wb.close()
+        raise
     write_decision_jsonl(decision_path, decision_records)
     try:
         experiment_path = RUN_DIR / "experiments" / "weak_sector_override_v1_observations.jsonl"
@@ -1559,6 +1575,7 @@ def update_workbook(
         errors.append(f"PERFORMANCE_SUMMARY_FAILED: {exc}")
     mark_runtime_phase(workbook_phase_seconds, "performance_summary_seconds", phase_started)
     phase_started = time.monotonic()
+    clear_buy_notification_outbox()
     outbox_path = buy_notification_outbox_path()
     if outbox_path is not None:
         write_buy_notification_outbox(
@@ -1999,7 +2016,7 @@ def read_settings(wb: Any) -> dict[str, Any]:
     return values
 
 
-def ensure_agent_columns(wb: Any) -> None:
+def ensure_agent_columns(wb: Any) -> tuple[int, int]:
     headers = {
         "Setup Watchlist": {
             16: "Chart URL",
@@ -2038,12 +2055,19 @@ def ensure_agent_columns(wb: Any) -> None:
         ws = wb[sheet_name]
         for col_idx, header in sheet_headers.items():
             ws.cell(1, col_idx, header)
+    # Validate the physical schema before this writer can use a filtered portfolio.
+    rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
+    invalid = invalid_holding_rows(rows)
+    if invalid:
+        raise UnsafeHoldings(invalid, {})
+    return ledger_boundary(wb)
 
 
 def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
-    ws = wb["Open Positions"]
+    rows = list(wb["Open Positions"].iter_rows(min_row=2, values_only=True))
+    partials = linked_partials(wb, rows)
     positions = {}
-    for row in ws.iter_rows(min_row=2, values_only=True):
+    for number, row in enumerate(rows, 2):
         if not row[0]:
             continue
         positions[str(row[0])] = {
@@ -2065,7 +2089,8 @@ def read_open_positions(wb: Any) -> dict[str, dict[str, Any]]:
             "chart_url": str(row[15] or ""),
             "selection_context": str(row[16] or ""),
             "decision_json": str(row[17] or ""),
-            "partial_taken": "partial" in str(row[13] or "").lower(),
+            "partial_taken": partials.get(number),
+            **({} if number in partials else {"_unresolved_tp1_row": number}),
         }
     return positions
 
@@ -2458,7 +2483,7 @@ def append_trade_log_row(
     screenshot_path: Path,
 ) -> None:
     ws = wb["Trade Log"]
-    row = next_row(ws)
+    row = next_journal_row(ws)
     ws.cell(row, 1, timestamp)
     ws.cell(row, 2, decision.action)
     ws.cell(row, 3, result.ticker)
@@ -2609,21 +2634,6 @@ def unique_text_values(*values: Any) -> list[str]:
     return output
 
 
-def write_open_positions(wb: Any, positions: dict[str, dict[str, Any]]) -> None:
-    ws = wb["Open Positions"]
-    if ws.max_row > 1:
-        ws.delete_rows(2, ws.max_row - 1)
-    for row_idx, pos in enumerate(positions.values(), start=2):
-        values = [
-            pos["ticker"], pos["entry_date"], pos["entry_price"], pos["current_price"], pos["quantity"],
-            pos["stop_loss"], pos["target_1"], pos["target_2"], pos["status"], pos["unrealized_usd"],
-            pos["unrealized_ils"], pos["exposure_ils"], pos["risk_ils"], pos.get("notes", ""), pos.get("screenshot", ""),
-            pos.get("chart_url", ""), pos.get("selection_context", ""), pos.get("decision_json", ""),
-        ]
-        for col_idx, value in enumerate(values, start=1):
-            ws.cell(row_idx, col_idx, value)
-
-
 def decision_json_text(decision: Decision) -> str:
     if not decision.decision_json:
         return ""
@@ -2717,7 +2727,7 @@ def append_update_log(
     decision_path: Path,
 ) -> None:
     ws = wb["Update Log"]
-    row = next_row(ws)
+    row = next_journal_row(ws)
     actions = ", ".join(f"{ticker}:{decision.action}" for ticker, decision in decisions.items())
     ws.cell(row, 1, timestamp)
     ws.cell(row, 2, run_id)

@@ -10,7 +10,6 @@ from app.agent_dashboard import (
     compute_realized_pnl,
     dashboard_section_payload,
     enrich_latest_run_status,
-    historical_tracker_copy,
     load_run_runtime_metrics,
     read_decision_setup_rows,
     scan_status_counts,
@@ -358,30 +357,6 @@ def test_compact_dashboard_payload_trims_heavy_collections_and_keeps_totals() ->
     assert compact["pagination"]["trades"]["closed_total"] == 7
     assert "trimmed" in compact["latest_run"]["summary_text"].lower()
     assert len(dashboard["latest_run"]["summary_text"]) == 30_000
-
-
-def test_historical_tracker_copy_removes_watchlist_rows_and_keeps_other_sheets(tmp_path) -> None:
-    from openpyxl import Workbook, load_workbook
-
-    tracker = tmp_path / "tracker.xlsx"
-    workbook = Workbook()
-    workbook.active.title = "Dashboard"
-    workbook.create_sheet("Setup Watchlist").append(["large", "row"])
-    workbook.create_sheet("Trade Log").append(["trade"])
-    workbook.create_sheet("Open Positions")
-    workbook.create_sheet("Update Log").append(["update"])
-    workbook.create_sheet("Settings")
-    workbook.create_sheet("Sources")
-    workbook.create_sheet("Agent Control")
-    workbook.create_sheet("Position Events")
-    workbook.save(tracker)
-
-    compact_tracker = historical_tracker_copy(tracker)
-    loaded = load_workbook(compact_tracker, data_only=True, read_only=True)
-
-    assert compact_tracker != tracker
-    assert loaded["Setup Watchlist"]["A1"].value is None
-    assert loaded["Update Log"]["A1"].value == "update"
 
 
 def test_read_decision_setup_rows_recovers_historical_scan(tmp_path) -> None:
@@ -794,3 +769,25 @@ def test_build_position_attention_filters_low_priority_and_sorts() -> None:
     assert [item["ticker"] for item in attention] == ["HIGH", "MED"]
     assert attention[0]["attention"]["level"] == "high"
     assert attention[1]["attention"]["level"] == "medium"
+
+
+def test_scan_evidence_keeps_zero_short_and_legacy_distinct():
+    from copy import deepcopy
+    base = {"run_status": "COMPLETE", "scan_complete": True, "tickers": ["A", "B", "C"]}
+    for fields, received, status, missing, estimated in [
+        ({"scan_coverage": {"requested": 3, "received": 0}}, 0, "FAILED", 3, False),
+        ({"summary_text": "Scan status: completed: 0 results; 3 unavailable"}, 0, "FAILED", 3, False),
+        ({"scan_coverage": {"requested": 3, "received": 2}}, 2, "PARTIAL_OK", 1, False),
+        ({}, 3, "COMPLETE", 0, True),
+    ]:
+        source = {**base, **fields}
+        original = deepcopy(source)
+        run = enrich_latest_run_status(source)
+        assert source == original
+        assert run["run_status"] == status
+        assert run["scan_complete"] is (status == "COMPLETE")
+        assert run["scan_coverage"]["received"] == received
+        assert run["scan_coverage"]["missing"] == missing
+        assert run["scan_coverage"]["estimated"] is estimated
+        assert run["missing_tickers"] == []
+        assert enrich_latest_run_status(run)["scan_coverage"] == run["scan_coverage"]

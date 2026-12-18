@@ -1,10 +1,17 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import main
 from app.execution_monitor_status import ExecutionMonitorStatus
+
+
+@pytest.fixture(autouse=True)
+def isolated_dashboard_cache(monkeypatch):
+    # Prevent a cached synthetic dashboard from another test changing this test's targets.
+    monkeypatch.setattr(main, "_AGENT_DASHBOARD_CACHE", {})
 
 
 class FakeClock:
@@ -81,7 +88,21 @@ def test_host_health_uses_current_persisted_monitor_heartbeat(monkeypatch, tmp_p
     assert health["executor_persistence_status"] == "PENDING"
     assert health["status"] == "attention"
 
-    receipt_path.write_text(json.dumps({"run_id": "monitor-1", "status": "PERSISTED_AND_DELIVERED"}))
+    for invalid_receipt in [
+        None, [], {"status": "PERSISTED_AND_DELIVERED", "event_count": 1},
+        {"run_id": "wrong", "status": "PERSISTED_AND_DELIVERED", "event_count": 1},
+        {"run_id": "monitor-1", "status": "PERSISTED_ONLY", "event_count": 1},
+        {"run_id": "monitor-1", "status": "PERSISTED_AND_DELIVERED", "event_count": 2},
+        {"run_id": "monitor-1", "status": "PERSISTED_AND_DELIVERED", "event_count": True},
+    ]:
+        receipt_path.write_text(json.dumps(invalid_receipt))
+        main.merge_host_monitor_health(dashboard)
+        assert health["executor_persistence_status"] == "PENDING"
+        assert health["status"] == "attention"
+
+    receipt_path.write_text(json.dumps({
+        "run_id": "monitor-1", "status": "PERSISTED_AND_DELIVERED", "event_count": 1,
+    }))
     main.merge_host_monitor_health(dashboard)
     assert health["executor_persistence_status"] == "CONFIRMED"
     assert health["status"] == "ok"
@@ -97,6 +118,32 @@ def test_host_health_uses_current_persisted_monitor_heartbeat(monkeypatch, tmp_p
     main.merge_host_monitor_health(dashboard)
     assert health["execution_sensor_status"] == "STALE"
     assert health["status"] == "attention"
+
+
+def test_host_health_does_not_confirm_missing_run_id_or_malformed_counts(monkeypatch, tmp_path):
+    monkeypatch.setenv("MARKET_LENS_HOST_MONITOR_ENABLED", "true")
+    heartbeat = tmp_path / "heartbeat.json"
+    receipt = tmp_path / "receipt.json"
+    monkeypatch.setenv("MARKET_LENS_MONITOR_HEARTBEAT_PATH", str(heartbeat))
+    monkeypatch.setenv("MARKET_LENS_HOST_MONITOR_PERSISTED_PATH", str(receipt))
+    monkeypatch.setattr(main, "session_status", lambda: {"regular_session_open": True})
+    dashboard = {"system_health": {"status": "degraded"}, "open_positions": [{"ticker": "CME"}]}
+    data = {"schema_version": 1, "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_count": 1, "positions_checked": 1, "status": "MONITOR_OK"}
+    receipt.write_text(json.dumps({"status": "PERSISTED_AND_DELIVERED", "event_count": 1}))
+    heartbeat.write_text(json.dumps(data))
+    main.merge_host_monitor_health(dashboard)
+    assert dashboard["system_health"]["executor_persistence_status"] == "PENDING"
+    assert dashboard["system_health"]["status"] == "degraded"
+
+    heartbeat.write_text(json.dumps({**data, "event_count": "broken", "positions_checked": []}))
+    main.merge_host_monitor_health(dashboard)
+    assert dashboard["system_health"]["execution_sensor_status"] == "DEGRADED"
+    assert dashboard["system_health"]["executor_persistence_status"] == "PENDING"
+
+    heartbeat.write_text("[]")
+    main.merge_host_monitor_health(dashboard)
+    assert dashboard["system_health"]["execution_sensor_status"] == "NOT_OBSERVED"
 
 
 def test_no_event_endpoint_records_active_sensor_without_executor_claim(monkeypatch, tmp_path) -> None:

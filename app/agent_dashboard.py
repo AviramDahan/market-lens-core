@@ -3,16 +3,14 @@ from __future__ import annotations
 from app.execution import sell_fill
 from app.decision_history import open_decision, resolve_decision
 
-import hashlib
 import json
 import os
 import re
-import tempfile
 from collections import defaultdict, deque
+from contextlib import closing
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import load_workbook
 
@@ -28,6 +26,9 @@ _SECTOR_MAP: dict[str, str] | None = None
 
 
 def build_agent_dashboard(project_root: Path, selected_date: str | None = None) -> dict[str, Any]:
+    if selected_date is not None and parse_selected_date_end(selected_date) is None:
+        return {"status": "invalid_date", "error": "Expected a valid date in YYYY-MM-DD format."}
+
     tracker_path = project_root / "agent_tracker" / TRACKER_NAME
     results_dir = project_root / "agent_results"
     screenshot_dir = results_dir / "screenshots"
@@ -39,53 +40,58 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
     if not tracker_path.exists():
         return {
             "status": "missing_tracker",
-            "error": f"{tracker_path} was not found.",
-            "tracker_url": "/agent/tracker",
+            "error": "Agent tracker is unavailable.",
+            "tracker_url": "" if selected_date else "/agent/tracker",
         }
 
-    workbook_path = historical_tracker_copy(tracker_path) if selected_date else tracker_path
-    wb = load_workbook(workbook_path, data_only=True, read_only=True)
-    settings = read_settings(wb)
+    # Read-only sheets are lazy. History needs the recorded decisions, never
+    # the current watchlist or a rewritten copy of a particular sheet number.
+    with closing(load_workbook(tracker_path, data_only=True, read_only=True)) as wb:
+        updates = read_updates(wb)
+        latest_update = select_update(updates, selected_date)
+        latest_run_timestamp = latest_update.get("timestamp")
+        snapshot = {
+            "selected_date": selected_date or "",
+            "resolved_timestamp": latest_run_timestamp,
+            "is_historical": bool(selected_date),
+            "available_dates": available_dates(updates),
+        }
+        if selected_date and not latest_update:
+            return {
+                "status": "history_unavailable",
+                "error": "No retained update on or before this date.",
+                "snapshot": snapshot,
+            }
+
+        settings = read_settings(wb)
+        if selected_date:
+            scoped_updates = historical_rows(updates, latest_run_timestamp)
+            scoped_trades = historical_trades(read_trades(wb), latest_run_timestamp)
+            latest_scan_update = select_latest_scan_update(scoped_updates, latest_update)
+            latest_monitor_update = select_latest_monitor_update(scoped_updates, latest_update)
+            decision_file, setup_rows = historical_decisions(decision_dir, latest_scan_update)
+            open_positions = reconstruct_open_positions(scoped_trades, setup_rows, latest_run_timestamp)
+        else:
+            scoped_updates = filter_records_until(updates, latest_run_timestamp)
+            scoped_trades = filter_records_until(read_trades(wb), latest_run_timestamp)
+            latest_scan_update = select_latest_scan_update(updates, latest_update)
+            latest_monitor_update = select_latest_monitor_update(updates, latest_update)
+            decision_file = latest_scan_update.get("decision_jsonl")
+            scan_stamp = latest_scan_update.get("timestamp")
+            setup_rows = read_setup_rows(wb, run_date=scan_stamp) if scan_stamp else []
+            open_positions = read_open_positions(wb)
+
+    latest_scan_timestamp = latest_scan_update.get("timestamp")
     currency = str(settings.get("budget_currency") or "USD").upper()
     starting_capital = to_float(
         settings.get("starting_capital_usd") or settings.get("starting_capital_ils"),
         100_000.0,
     )
 
-    updates = read_updates(wb)
-    trades = read_trades(wb)
-    latest_update = select_update(updates, selected_date)
-    latest_run_timestamp = latest_update.get("timestamp")
-    latest_scan_update = select_latest_scan_update(updates, latest_update)
-    latest_scan_timestamp = latest_scan_update.get("timestamp")
-    setup_rows = (
-        read_setup_rows(wb, cutoff=latest_run_timestamp)
-        if selected_date
-        else read_setup_rows(wb, run_date=latest_scan_timestamp)
-    )
-    if selected_date and not setup_rows:
-        decision_path = resolve_record_file(
-            latest_scan_update.get("decision_jsonl") or latest_update.get("decision_jsonl"),
-            decision_dir,
-            ".jsonl",
-        )
-        setup_rows = read_decision_setup_rows(decision_path)
-    if not setup_rows and not selected_date:
-        setup_rows = read_setup_rows(wb, recent_limit=25)
-    scoped_updates = filter_records_until(updates, latest_run_timestamp)
-    scoped_trades = filter_records_until(trades, latest_run_timestamp)
-    current_snapshot = not selected_date and latest_update == (updates[-1] if updates else {})
-    open_positions = (
-        read_open_positions(wb)
-        if current_snapshot
-        else reconstruct_open_positions(scoped_trades, setup_rows, latest_run_timestamp)
-    )
-    wb.close()
     realized = compute_realized_pnl(scoped_trades)
     full_trade_performance = compute_full_trade_performance(scoped_trades)
     annotated_trades = realized.get("trades", scoped_trades)
     execution_review = annotate_historical_execution_review(annotated_trades, full_trade_performance, results_dir)
-    latest_monitor_update = select_latest_monitor_update(updates, latest_update)
     latest_monitor_status = load_monitor_status(position_monitor_dir) if not selected_date else {}
     if parse_timestamp(latest_monitor_status.get("timestamp")) > parse_timestamp(latest_monitor_update.get("timestamp")):
         latest_monitor_update = latest_monitor_status
@@ -106,26 +112,21 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
     latest_summary_path = resolve_record_file(latest_update.get("summary"), summary_dir, ".md")
     if not latest_summary_path:
         latest_summary_path = resolve_record_file(latest_update.get("summary"), position_monitor_dir, ".md")
-    if not selected_date and not latest_summary_path:
-        latest_summary_path = resolve_latest_file(summary_dir, ".md")
     latest_summary = latest_summary_path.read_text(encoding="utf-8") if latest_summary_path else ""
     latest_scan_summary_path = resolve_record_file(latest_scan_update.get("summary"), summary_dir, ".md")
     latest_scan_summary = (
         latest_scan_summary_path.read_text(encoding="utf-8")
         if latest_scan_summary_path
-        else latest_summary
+        else ""
     )
-    latest_runtime = load_run_runtime_metrics(runtime_dir, str(latest_scan_update.get("run_id") or ""))
+    scan_run_id = str(latest_scan_update.get("run_id") or "").strip()
+    latest_runtime = load_run_runtime_metrics(runtime_dir, scan_run_id) if scan_run_id else {}
+    if latest_runtime.get("run_id", scan_run_id) != scan_run_id:
+        latest_runtime = {}
     scan_status = str(latest_runtime.get("scan_status") or summary_value(latest_scan_summary, "Scan status"))
     raw_run_status = str(latest_runtime.get("run_status") or summary_value(latest_scan_summary, "Run status"))
     scan_metadata_source = "runtime" if latest_runtime else ("summary" if scan_status or raw_run_status else "update_log_fallback")
-    received_count, unavailable_count = scan_status_counts(scan_status)
-    received_count = to_int(latest_runtime.get("result_cards_read"), received_count)
     update_tickers = latest_scan_update.get("tickers") if isinstance(latest_scan_update.get("tickers"), list) else []
-    if not received_count and update_tickers:
-        received_count = len(update_tickers)
-        scan_status = scan_status or f"completed: {received_count} results"
-        raw_run_status = raw_run_status or "OK"
     missing_tickers = [
         str(ticker).strip().upper()
         for ticker in latest_runtime.get("missing_tickers", [])
@@ -136,16 +137,14 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         if isinstance(latest_runtime.get("ticker_recovery"), dict)
         else {}
     )
-    requested_count = to_int(
-        latest_runtime.get("tickers_requested"),
-        received_count + max(unavailable_count, len(missing_tickers)),
+    received_count, requested_count, unavailable_count, estimated = _scan_counts(
+        latest_runtime, scan_status, update_tickers, missing_tickers,
     )
-    raw_scan_complete = latest_runtime.get("scan_complete")
-    scan_complete = (
-        bool(raw_scan_complete)
-        if isinstance(raw_scan_complete, bool)
-        else not (missing_tickers or unavailable_count)
-    )
+    if estimated and received_count:
+        scan_status = f"completed: {received_count} results"
+        raw_run_status = raw_run_status or "OK"
+    scan_complete = (received_count > 0 and received_count >= requested_count and unavailable_count == 0
+                     and latest_runtime.get("scan_complete") is not False)
     scan_coverage = build_scan_coverage(
         requested=requested_count,
         received=received_count,
@@ -154,7 +153,7 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
     if unavailable_count > scan_coverage["missing"]:
         scan_coverage["missing"] = unavailable_count
     scan_coverage["source"] = scan_metadata_source
-    scan_coverage["estimated"] = scan_metadata_source == "update_log_fallback"
+    scan_coverage["estimated"] = estimated
     canonical_run_status = normalize_run_status(
         raw_run_status,
         scan_complete=scan_complete,
@@ -163,24 +162,29 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         requested=requested_count,
         missing_tickers=missing_tickers,
     )
+    if selected_date and not latest_scan_update:
+        # A retained monitor update proves portfolio state, not a failed scan
+        # or complete coverage of an empty universe.
+        canonical_run_status = "UNAVAILABLE"
+        scan_coverage.update(source="unavailable", coverage_pct=None)
     screenshot_source = latest_update.get("screenshot") or latest_scan_update.get("screenshot")
     if not selected_date and not screenshot_source:
         screenshot_source = resolve_latest_file(screenshot_dir, ".png")
     latest_screenshot = resolve_asset_url(screenshot_source)
 
-    latest_setups = [
-        row for row in setup_rows if latest_scan_timestamp and row.get("run_date") == latest_scan_timestamp
-    ]
-    if not latest_setups and not selected_date:
-        latest_setups = setup_rows[-25:]
+    valid_setups = latest_scan_update.get("valid_setups", 0) if received_count else 0
+    latest_setups = setup_rows if selected_date else _current_scan_setups(
+        setup_rows, latest_scan_timestamp, latest_runtime, scan_status, scan_coverage,
+    )
 
     action_counts: dict[str, int] = defaultdict(int)
     for setup in latest_setups:
         action_counts[str(setup.get("action") or "UNKNOWN")] += 1
     latest_decisions = [setup["decision_json"] for setup in latest_setups if setup.get("decision_json")]
     latest_dt = parse_timestamp(latest_update.get("timestamp"))
-    daily_summary = load_period_summary(summary_dir, "daily", latest_dt)
-    weekly_summary = load_period_summary(summary_dir, "weekly", latest_dt)
+    summary_run_id = scan_run_id if selected_date else None
+    daily_summary = load_period_summary(summary_dir, "daily", latest_dt, run_id=summary_run_id)
+    weekly_summary = load_period_summary(summary_dir, "weekly", latest_dt, run_id=summary_run_id)
     summary = {
         "starting_capital_ils": starting_capital,
         "currency": currency,
@@ -228,27 +232,20 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
 
     dashboard = {
         "status": "ok",
-        "tracker_url": "/agent/tracker",
+        "tracker_url": "" if selected_date else "/agent/tracker",
         "github_actions_url": "https://github.com/AviramDahan/market-lens-scanner/actions/workflows/market-lens-agent.yml",
-        "snapshot": {
-            "selected_date": selected_date or "",
-            "resolved_timestamp": latest_run_timestamp,
-            "is_historical": bool(selected_date),
-            "available_dates": available_dates(updates),
-        },
+        "snapshot": snapshot,
         "summary": summary,
         "latest_run": {
             "timestamp": latest_update.get("timestamp"),
             "run_id": latest_update.get("run_id"),
             "tickers": latest_update.get("tickers", []),
-            "valid_setups": latest_update.get("valid_setups", 0),
+            "valid_setups": latest_update.get("valid_setups", 0) if selected_date else valid_setups,
             "trade_ready_setups": count_trade_ready(latest_setups),
             "actions_summary": latest_update.get("actions_summary", ""),
             "screenshot_url": latest_screenshot,
             "summary_url": resolve_asset_url(latest_summary_path),
-            "decision_jsonl_url": resolve_asset_url(
-                latest_scan_update.get("decision_jsonl") or latest_update.get("decision_jsonl") or resolve_latest_file(decision_dir, ".jsonl")
-            ),
+            "decision_jsonl_url": resolve_asset_url(decision_file),
             "summary_text": latest_summary,
             "action_counts": dict(sorted(action_counts.items())),
             "market_regime": latest_decisions[0].get("market_regime", "") if latest_decisions else "",
@@ -297,33 +294,6 @@ def build_agent_dashboard(project_root: Path, selected_date: str | None = None) 
         },
     }
     return sanitize_dashboard_media_urls(dashboard, project_root)
-
-
-def historical_tracker_copy(tracker_path: Path) -> Path:
-    """Cache a workbook without the oversized watchlist sheet for historical views."""
-    try:
-        stat = tracker_path.stat()
-        cache_dir = Path(tempfile.gettempdir()) / "market-lens-dashboard"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        source_key = hashlib.sha1(str(tracker_path.resolve()).encode("utf-8")).hexdigest()[:12]
-        cached = cache_dir / f"tracker-{source_key}-{stat.st_size}-{stat.st_mtime_ns}.xlsx"
-        if cached.exists():
-            return cached
-
-        pending = cached.with_suffix(".tmp")
-        empty_sheet = (
-            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            b"<sheetData/></worksheet>"
-        )
-        with ZipFile(tracker_path) as source, ZipFile(pending, "w", ZIP_DEFLATED) as target:
-            for item in source.infolist():
-                content = empty_sheet if item.filename == "xl/worksheets/sheet2.xml" else source.read(item.filename)
-                target.writestr(item, content)
-        os.replace(pending, cached)
-        return cached
-    except (OSError, ValueError):
-        return tracker_path
 
 
 def compact_agent_dashboard_payload(
@@ -484,29 +454,131 @@ def scan_status_counts(scan_status: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2) or 0)
 
 
+def _scan_counts(record: dict, status: str, tickers: list, missing: list) -> tuple[int, int, int, bool]:
+    coverage = record.get("scan_coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    parsed, unavailable = scan_status_counts(status)
+
+    def count(value, default=0):
+        if isinstance(value, bool):
+            return default
+        try:
+            return max(0, to_int(value, default))
+        except OverflowError:
+            return default
+
+    estimated = False
+    if "result_cards_read" in record or "received" in coverage:
+        received = count(record.get("result_cards_read", coverage.get("received")))
+    elif status.strip():
+        received = parsed
+    else:
+        received, estimated = len(tickers), bool(tickers)
+    unavailable = max(unavailable, count(coverage.get("missing")), len(set(missing)))
+    requested = count(record.get("tickers_requested", coverage.get("requested")), received + unavailable)
+    return received, requested, unavailable, estimated
+
+
+def _current_scan_setups(
+    rows: list[dict[str, Any]], timestamp: Any, record: dict[str, Any], status: str, coverage: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Only the scanner can identify current candidates, never a monitor or file order."""
+    if not timestamp:
+        return []
+    original = record.get("scan_coverage")
+    original = original if isinstance(original, dict) else {}
+    missing = record.get("missing_tickers") or original.get("missing_tickers") or []
+    excluded = {str(t).strip().upper() for t in missing} if isinstance(missing, list) else set()
+    matching = []
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("ticker") or "").upper() in excluded:
+            continue
+        decision = row.get("decision_json") or {}
+        if not isinstance(decision, dict):
+            continue
+        stamp = row.get("run_date") or decision.get("timestamp")
+        if stamp == timestamp and (not decision.get("timestamp") or decision["timestamp"] == timestamp):
+            matching.append(row)
+
+    # An estimate is not a bound. Unknown legacy counts can still have dated rows.
+    recorded = "result_cards_read" in record or "received" in original or bool(status.strip())
+    if recorded and not coverage.get("estimated") and len(matching) > coverage["received"]:
+        # Includes explicit zero. Never guess which of conflicting rows to keep.
+        return []
+    return matching
+
+
+def _unattributed_legacy_cards(run: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Older snapshots held undated cards and no scanner evidence at all."""
+    evidence_keys = ("latest_scan_timestamp", "latest_scan_run_id", "result_cards_read",
+                     "scan_coverage", "scan_complete", "scan_status", "run_status", "missing_tickers")
+    if not rows or is_monitor_update(run) or any(key in run for key in evidence_keys):
+        return False
+    if any(summary_value(run.get("summary_text"), label) for label in ("Scan status", "Run status")):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or row.get("run_date"):
+            return False
+        decision = row.get("decision_json") or {}
+        if not isinstance(decision, dict) or decision.get("timestamp"):
+            return False
+    return True
+
+
+def scope_snapshot_candidates(dashboard: dict[str, Any]) -> None:
+    """Repair the response copy of snapshots written with the old last-25 fallback."""
+    raw = dashboard.get("latest_run") if isinstance(dashboard.get("latest_run"), dict) else {}
+    run = dashboard["latest_run"] = enrich_latest_run_status(raw)
+    stamp = raw.get("latest_scan_timestamp")
+    if "latest_scan_timestamp" not in raw and not is_monitor_update(raw):
+        stamp = raw.get("timestamp")
+    rows = dashboard.get("latest_setups") if isinstance(dashboard.get("latest_setups"), list) else []
+    if _unattributed_legacy_cards(raw, rows):
+        return
+
+    matching = _current_scan_setups(rows, stamp, raw, run["scan_status"], run["scan_coverage"])
+    if matching and len(matching) == len(rows) and run["scan_complete"]:
+        return
+
+    decisions = [row["decision_json"] for row in matching if row.get("decision_json")]
+    diagnostics = build_decision_diagnostics(matching)
+    dashboard["latest_setups"] = matching
+    dashboard["latest_decisions"] = decisions
+    dashboard["decision_diagnostics"] = diagnostics
+    dashboard.pop("risk_dashboard", None)  # Regenerate capacity from the same decisions.
+    if not isinstance(dashboard.get("pagination"), dict):
+        dashboard["pagination"] = {}
+    dashboard["pagination"]["actions"] = {
+        "total": len(matching), "returned": len(matching), "offset": 0,
+    }
+    run["trade_ready_setups"] = count_trade_ready(matching)
+    run["action_counts"] = diagnostics["action_counts"]
+    run["market_regime"] = decisions[0].get("market_regime", "") if decisions else ""
+    if not matching:
+        run["decision_jsonl_url"] = ""
+        if not run["scan_coverage"]["received"]:
+            run["valid_setups"] = 0
+
+
 def enrich_latest_run_status(latest_run: dict[str, Any]) -> dict[str, Any]:
     """Backfill canonical scan status on snapshots written by older agents."""
     enriched = dict(latest_run or {})
     summary_text = str(enriched.get("summary_text") or "")
     scan_status = str(enriched.get("scan_status") or summary_value(summary_text, "Scan status"))
     raw_run_status = str(enriched.get("run_status") or summary_value(summary_text, "Run status"))
-    received, unavailable = scan_status_counts(scan_status)
-    if not received:
-        tickers = enriched.get("tickers") if isinstance(enriched.get("tickers"), list) else []
-        received = len(tickers)
-        if received and not scan_status:
-            scan_status = f"completed: {received} results"
-            raw_run_status = raw_run_status or "OK"
-    missing_tickers = (
-        [str(ticker).strip().upper() for ticker in enriched.get("missing_tickers", []) if str(ticker).strip()]
-        if isinstance(enriched.get("missing_tickers"), list)
-        else []
-    )
+    tickers = enriched.get("tickers") if isinstance(enriched.get("tickers"), list) else []
+    if str(enriched.get("run_id") or "").lower().startswith("monitor"):
+        tickers = []
     existing_coverage = enriched.get("scan_coverage") if isinstance(enriched.get("scan_coverage"), dict) else {}
-    requested = to_int(existing_coverage.get("requested"), received + max(unavailable, len(missing_tickers)))
-    received = to_int(existing_coverage.get("received"), received)
-    raw_complete = enriched.get("scan_complete")
-    scan_complete = bool(raw_complete) if isinstance(raw_complete, bool) else not (unavailable or missing_tickers)
+    missing_values = enriched.get("missing_tickers", existing_coverage.get("missing_tickers"))
+    missing_tickers = ([str(ticker).strip().upper() for ticker in missing_values if str(ticker).strip()]
+                       if isinstance(missing_values, list) else [])
+    received, requested, unavailable, estimated = _scan_counts(enriched, scan_status, tickers, missing_tickers)
+    if estimated and received:
+        scan_status = f"completed: {received} results"
+        raw_run_status = raw_run_status or "OK"
+    scan_complete = (received > 0 and received >= requested and unavailable == 0
+                     and enriched.get("scan_complete") is not False)
     coverage = build_scan_coverage(
         requested=requested,
         received=received,
@@ -516,7 +588,7 @@ def enrich_latest_run_status(latest_run: dict[str, Any]) -> dict[str, Any]:
         coverage["missing"] = unavailable
     coverage.update({key: value for key, value in existing_coverage.items() if key not in coverage})
     coverage.setdefault("source", "snapshot_summary")
-    coverage.setdefault("estimated", True)
+    coverage["estimated"] = estimated or coverage.get("estimated") is True
     enriched.update(
         {
             "run_status": normalize_run_status(
@@ -714,7 +786,9 @@ def diagnostic_buy_zone_distance(item: dict[str, Any]) -> float:
     return abs(price - nearest) / price * 100 if price else 999.0
 
 
-def load_period_summary(summary_dir: Path, period: str, timestamp: datetime) -> dict[str, Any]:
+def load_period_summary(
+    summary_dir: Path, period: str, timestamp: datetime, *, run_id: str | None = None,
+) -> dict[str, Any]:
     if timestamp == datetime.min:
         return {}
     if period == "daily":
@@ -724,13 +798,14 @@ def load_period_summary(summary_dir: Path, period: str, timestamp: datetime) -> 
         path = summary_dir / f"weekly_summary_{year}-W{week:02d}.json"
     else:
         return {}
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        return payload if isinstance(payload, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    payload = read_json_object(path)
+    # The writer replaces the file throughout the period. A date in the
+    # filename alone does not tie the contents to a particular scan.
+    if run_id is not None:
+        metrics = payload.get("runtime_metrics")
+        if not run_id or not isinstance(metrics, dict) or metrics.get("run_id") != run_id:
+            return {}
+    return payload
 
 
 def build_decision_diagnostics(setups: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1472,7 +1547,7 @@ def load_monitor_status(position_monitor_dir: Path) -> dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if payload.get("schema_version") != 1 or not payload.get("timestamp"):
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1 or not payload.get("timestamp"):
         return {}
     return payload
 
@@ -1494,7 +1569,10 @@ def sanitize_dashboard_media_urls(value: Any, project_root: Path) -> Any:
     if not isinstance(value, str) or not value.startswith("/agent-results/"):
         return value
     relative = value.split("/agent-results/", 1)[1].split("?", 1)[0].split("#", 1)[0]
-    return value if (project_root / "agent_results" / relative).exists() else ""
+    path = project_root / "agent_results" / relative
+    if path.parent == project_root / "agent_results" / "decisions" and path.suffix == ".jsonl":
+        return value if resolve_decision(path) else ""
+    return value if path.exists() else ""
 
 
 def read_settings(wb: Any) -> dict[str, Any]:
@@ -1748,26 +1826,76 @@ def read_decision_setup_rows(path: Path | None) -> list[dict[str, Any]]:
     return rows
 
 
+def historical_decisions(
+    directory: Path, scan: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]]:
+    # References can come from a different host. Only serve the named file
+    # through the retained .jsonl URL, even when only .jsonl.gz remains.
+    name = Path(str(scan.get("decision_jsonl") or "").replace("\\", "/")).name.removesuffix(".gz")
+    if not name.endswith(".jsonl"):
+        return "", []
+    path = resolve_decision(directory / name)
+    if path is None:
+        return "", []
+    rows = read_decision_setup_rows(path)
+    matching = [row for row in rows if row.get("run_date") == scan.get("timestamp")]
+    # A mixed file cannot be offered as a download for a single historical scan.
+    url = f"/agent-results/decisions/{name}" if len(matching) == len(rows) else ""
+    return url, matching
+
+
+def historical_time(value: Any) -> datetime:
+    """Tracker timestamps without an offset are UTC. Unknown dates prove no cutoff."""
+    try:
+        stamp = datetime.fromisoformat(str(value).removesuffix("Z"))
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+        return stamp
+    except (ValueError, OverflowError):
+        return datetime.min
+
+
+def historical_rows(records: list[dict[str, Any]], cutoff: Any) -> list[dict[str, Any]]:
+    end = historical_time(cutoff)
+    timed = [(historical_time(row.get("timestamp")), row) for row in records]
+    return [row for stamp, row in sorted(timed, key=lambda item: item[0]) if datetime.min < stamp <= end]
+
+
+def historical_trades(records: list[dict[str, Any]], cutoff: Any) -> list[dict[str, Any]]:
+    """Exclude forward returns written back to old rows after an exit."""
+    trades = historical_rows(records, cutoff)
+    for trade in trades:
+        # The workbook has no per-horizon observation timestamps. Keep the
+        # original financial event without presenting later returns as known.
+        decision = trade.get("decision_json")
+        if isinstance(decision, dict):
+            decision.pop("outcome_backfill_checked_date", None)
+        for horizon in (1, 3, 5, 10):
+            key = f"outcome_after_{horizon}d"
+            trade[key] = None
+            if isinstance(decision, dict):
+                decision.pop(key, None)
+    return trades
+
+
 def select_update(updates: list[dict[str, Any]], selected_date: str | None) -> dict[str, Any]:
-    if not updates:
+    if selected_date is None:
+        return updates[-1] if updates else {}
+    end = parse_selected_date_end(selected_date)
+    if end is None:
         return {}
-    if not selected_date:
-        return updates[-1]
-
-    end_of_day = parse_selected_date_end(selected_date)
-    if not end_of_day:
-        return updates[-1]
-
-    selected = [update for update in updates if parse_timestamp(update.get("timestamp")) <= end_of_day]
-    return selected[-1] if selected else {}
+    latest, latest_time = {}, datetime.min
+    for update in updates:
+        stamp = historical_time(update.get("timestamp"))
+        if stamp != datetime.min and latest_time <= stamp <= end:
+            latest, latest_time = update, stamp
+    return latest
 
 
 def select_latest_scan_update(updates: list[dict[str, Any]], latest_update: dict[str, Any]) -> dict[str, Any]:
-    if not updates:
+    if not latest_update or latest_update not in updates:
         return {}
-    end_index = len(updates) - 1
-    if latest_update in updates:
-        end_index = updates.index(latest_update)
+    end_index = updates.index(latest_update)
     for update in reversed(updates[: end_index + 1]):
         if not is_monitor_update(update):
             return update
@@ -1775,11 +1903,9 @@ def select_latest_scan_update(updates: list[dict[str, Any]], latest_update: dict
 
 
 def select_latest_monitor_update(updates: list[dict[str, Any]], latest_update: dict[str, Any]) -> dict[str, Any]:
-    if not updates:
+    if not latest_update or latest_update not in updates:
         return {}
-    end_index = len(updates) - 1
-    if latest_update in updates:
-        end_index = updates.index(latest_update)
+    end_index = updates.index(latest_update)
     for update in reversed(updates[: end_index + 1]):
         if is_monitor_update(update):
             return update
@@ -1798,15 +1924,8 @@ def filter_records_until(records: list[dict[str, Any]], cutoff: Any, key: str = 
 
 
 def available_dates(updates: list[dict[str, Any]]) -> list[str]:
-    dates = []
-    seen = set()
-    for update in updates:
-        parsed = parse_timestamp(update.get("timestamp"))
-        text = parsed.date().isoformat()
-        if text not in seen:
-            seen.add(text)
-            dates.append(text)
-    return dates
+    stamps = (historical_time(update.get("timestamp")) for update in updates)
+    return sorted({stamp.date().isoformat() for stamp in stamps if stamp != datetime.min})
 
 
 def reconstruct_open_positions(
@@ -2625,10 +2744,10 @@ def data_rows(ws: Any) -> list[tuple[Any, ...]]:
 
 
 def parse_selected_date_end(value: str | None) -> datetime | None:
-    if not value:
+    if not value or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         return None
     try:
-        parsed = datetime.strptime(value[:10], "%Y-%m-%d").date()
+        parsed = datetime.strptime(value, "%Y-%m-%d").date()
     except ValueError:
         return None
     return datetime.combine(parsed, time.max)

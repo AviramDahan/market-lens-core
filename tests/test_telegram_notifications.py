@@ -887,12 +887,18 @@ def test_monitor_notification_outbox_defers_sending_until_explicit_delivery(monk
         trade_id="trade-1",
     )
 
+    candidate = tmp_path / "candidate.xlsx"
+    settings.excel_path.write_bytes(b"before")
+    candidate.write_bytes(b"after")
     position_monitor.write_notification_outbox(
         [({"ticker": "MSFT", "entry_price": 100, "quantity": 3}, event)],
         settings=settings,
         run_id="monitor-1",
         timestamp="2026-09-10T14:32:00+00:00",
+        candidate=candidate,
     )
+    candidate.replace(settings.excel_path)
+    position_monitor.monitor_outbox.release_saved(outbox, settings.excel_path)
 
     assert outbox.exists()
     assert sent_messages == []
@@ -938,3 +944,18 @@ def test_position_attention_message_is_read_only_and_includes_distance() -> None
     assert "Distance: 0.42%" in message
     assert "$215.00 (+7.50%)" in message
     assert "no portfolio change yet" in message
+
+
+def test_monitor_policy_never_retries_a_lost_photo_as_text():
+    calls = []
+
+    def fake_opener(request, **kwargs):
+        calls.append(request.full_url.split("/")[-1])
+        raise TimeoutError("no response")
+
+    result = send_telegram_notification(
+        "fixture", settings=TelegramSettings(bot_token="fixture", chat_id="fixture", timeout_seconds=1),
+        chart_ref="https://example.com/chart.png", opener=fake_opener, retry_failed_photo=False,
+    )
+    assert not result.sent and result.status == "failed"
+    assert calls == ["sendPhoto"]

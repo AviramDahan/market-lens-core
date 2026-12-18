@@ -9,6 +9,10 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 
+# The smoke must use the same private origin as the UI agent, not a public URL.
+HEALTH_URL = "http://market-lens-web.internal:8000/health"
+
+
 def main() -> None:
     tracker = Path("/app/agent_tracker/market_lens_agent_portfolio_budget_100k.xlsx")
     if not tracker.is_file() or tracker.stat().st_size == 0:
@@ -16,7 +20,7 @@ def main() -> None:
     deadline = time.monotonic() + 45
     while True:
         try:
-            with urllib.request.urlopen("http://web:8000/health", timeout=3) as response:
+            with urllib.request.urlopen(HEALTH_URL, timeout=3) as response:
                 if response.status == 200:
                     break
         except (OSError, urllib.error.URLError):
@@ -28,7 +32,7 @@ def main() -> None:
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
-            response = page.goto("http://web:8000/health", timeout=15000)
+            response = page.goto(HEALTH_URL, timeout=15000)
             if response is None or response.status != 200:
                 raise RuntimeError("Runtime web health was not reachable from Chromium")
         finally:

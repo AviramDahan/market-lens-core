@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 
 from app.data import fetch_intraday_frame
-from app.trading_clock import INTERVAL_MINUTES, session_status
+from app.trading_clock import INTERVAL_MINUTES, observation_horizon, session_status
 
 
 def validated_position_frame(frame: pd.DataFrame, *, interval: str, now: datetime) -> pd.DataFrame:
@@ -20,7 +20,8 @@ def validated_position_frame(frame: pd.DataFrame, *, interval: str, now: datetim
     if minutes is None:
         raise ValueError("Unsupported position bar interval")
     # Ignore an unfinished candle before examining its still-changing OHLC.
-    completed = frame.loc[frame.index + timedelta(minutes=minutes) <= now]
+    horizon = observation_horizon(frame, now)
+    completed = frame.loc[frame.index + timedelta(minutes=minutes) <= horizon]
     if completed.empty:
         raise ValueError("No completed position bars available")
     prices = completed[["Open", "High", "Low", "Close"]].astype(float)

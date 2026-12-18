@@ -91,3 +91,11 @@ def test_coverage_is_structured_and_deduplicates_symbols() -> None:
         "missing_tickers": ["ARM", "MMC", "RDDT"],
         "coverage_pct": 97.84,
     }
+
+
+def test_short_count_remains_partial_even_without_named_missing_tickers():
+    assert normalize_run_status("COMPLETE", scan_complete=True, requested=3, received=2) == PARTIAL_OK
+    assert normalize_run_status("COMPLETE", requested=0, received=0) == FAILED
+    assert normalize_run_status("AUTH_FAILED", requested=3, received=0) == AUTH_FAILED
+    assert normalize_run_status("COMPLETE") == COMPLETE  # Historical record without a count.
+    assert build_scan_coverage(requested=4, received=2, missing_tickers=["A", "A"])["missing"] == 2

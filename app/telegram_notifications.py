@@ -180,6 +180,7 @@ def send_telegram_notification(
     settings: TelegramSettings | None = None,
     opener: Callable[..., Any] = urlopen,
     dedupe_key: str = "",
+    retry_failed_photo: bool = True,
 ) -> TelegramSendResult:
     """Deliver one Telegram message, embedding the chart when it is safe.
 
@@ -198,7 +199,10 @@ def send_telegram_notification(
             opener=opener,
             dedupe_key=dedupe_key,
         )
-        if photo_outcome.sent or photo_outcome.status == "duplicate":
+        # A timeout may mean the photo was already accepted. A fenced monitor
+        # delivery must not turn an unknown outcome into a second message.
+        if (photo_outcome.sent or photo_outcome.status == "duplicate"
+                or (not retry_failed_photo and photo_outcome.status == "failed")):
             return photo_outcome
 
     return send_telegram_message(
