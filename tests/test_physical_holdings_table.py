@@ -51,11 +51,25 @@ def table_book(path, unsupported=None):
     return first
 
 
-def test_table_metadata_survives_hold_append_and_reload(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_table_metadata_survives_hold_append_and_reload(tmp_path, legacy):
     path = tmp_path / "holdings.xlsx"
     first = table_book(path)
     wb = load_workbook(path)
     ws = wb["Open Positions"]
+    if legacy:
+        for i, old, label in [
+            (6, "Stop Loss", "Stop Loss USD"), (7, "Target 1", "Target 1 USD"),
+            (8, "Target 2", "Target 2 USD"), (11, "Unrealized P/L (ILS)", "Unrealized P/L"),
+            (12, "Exposure (ILS)", "Exposure"), (13, "Open Risk (ILS)", "Risk"),
+            (15, "Last Screenshot", "Screenshot"),
+        ]:
+            ws.tables["HoldingsFixture"].tableColumns[i - 1].name = old
+            ws.cell(1, i).value = label
+        ws["T2"] = "=SUM(HoldingsFixture[Stop Loss])"
+    original_labels = [col.name for col in ws.tables["HoldingsFixture"].tableColumns]
+    original_headers = [ws.cell(1, col).value for col in range(1, 16)]
+    original_formula = ws["T2"].value
     write_open_positions(wb, {"FIRST": first}, boundary=ledger_boundary(wb))
     assert ws.tables["HoldingsFixture"].ref == "A1:O2"
     boundary = ledger_boundary(wb)
@@ -71,19 +85,26 @@ def test_table_metadata_survives_hold_append_and_reload(tmp_path):
         assert table.ref == table.autoFilter.ref == "A1:O3"
         assert table.displayName == "HoldingsFixture" and table.tableStyleInfo.showRowStripes
         assert table.tableStyleInfo.name == "TableStyleMedium2"
-        assert [column.name for column in table.tableColumns] == list(FIELDS[:15])
-        assert (ws["A2"].value, ws["A3"].value, ws["T2"].value) == ("FIRST", "SECOND", "=L2")
+        assert [column.name for column in table.tableColumns] == original_labels
+        assert [ws.cell(1, col).value for col in range(1, 16)] == original_headers
+        assert (ws["A2"].value, ws["A3"].value, ws["T2"].value) == ("FIRST", "SECOND", original_formula)
     finally:
         wb.close()
 
 
-@pytest.mark.parametrize("feature", ["formula", "sort", "filter"])
+@pytest.mark.parametrize("feature", ["formula", "sort", "filter", "unknown_header", "misplaced_alias"])
 def test_unsupported_table_fails_before_changing_holding_cells(tmp_path, feature):
     path = tmp_path / "holdings.xlsx"
     first = table_book(path, feature)
     before = path.read_bytes()
     wb = load_workbook(path)
     try:
+        ws = wb["Open Positions"]
+        if feature == "unknown_header":
+            ws["F1"] = "Unrecognized label"
+        elif feature == "misplaced_alias":
+            ws.tables["HoldingsFixture"].tableColumns[6].name = "Stop Loss"
+            ws["G1"] = "Stop Loss USD"
         first["current_price"] = 999
         with pytest.raises(UnverifiedLayout, match="Unsupported holding table metadata"):
             write_open_positions(wb, {"FIRST": first}, boundary=ledger_boundary(wb))

@@ -7,6 +7,7 @@ reason to rebuild the sheet. No workbook or external I/O in this module.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from typing import Any
 
@@ -26,6 +27,28 @@ FIELDS = (
     "target_1", "target_2", "status", "unrealized_usd", "unrealized_ils", "exposure_ils",
     "risk_ils", "notes", "screenshot", "chart_url", "selection_context", "decision_json",
 )
+
+# Keep the existing table's structured-reference names and the sheet labels.
+# Only the known, positional legacy pairs may differ.
+LEGACY_HEADER_PAIRS = {
+    "stop_loss": ("stop loss", "stop loss usd"),
+    "target_1": ("target 1", "target 1 usd"),
+    "target_2": ("target 2", "target 2 usd"),
+    "unrealized_ils": ("unrealized p l ils", "unrealized p l"),
+    "exposure_ils": ("exposure ils", "exposure"),
+    "risk_ils": ("open risk ils", "risk"),
+    "screenshot": ("last screenshot", "screenshot"),
+}
+
+
+def _compatible_header(index: int, table_label: str, sheet_label: Any) -> bool:
+    if not isinstance(sheet_label, str) or not sheet_label.strip():
+        return False
+    if table_label == sheet_label:
+        return True
+    pair = tuple(" ".join(re.findall(r"[a-z0-9]+", label.lower()))
+                 for label in (table_label, sheet_label))
+    return pair == LEGACY_HEADER_PAIRS.get(FIELDS[index - 1])
 
 
 class UnverifiedLayout(ValueError):
@@ -150,7 +173,8 @@ def _holding_table(ws):
             or table.sortState or vars(table).get("extLst")
             or (filter_ is not None and (filter_.ref != table.ref or filter_.filterColumn or filter_.sortState))
             or len(table.tableColumns) != right
-            or any(column.name != ws.cell(1, index).value or column.calculatedColumnFormula
+            or any(not _compatible_header(index, column.name, ws.cell(1, index).value)
+                   or column.calculatedColumnFormula
                    or column.totalsRowFormula or column.totalsRowFunction or column.xmlColumnPr
                    or column.queryTableFieldId is not None
                    for index, column in enumerate(table.tableColumns, 1))):
