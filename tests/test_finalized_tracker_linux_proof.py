@@ -58,7 +58,10 @@ exit "$rc"
                  "--network=none", "--read-only", "--cap-drop=ALL",
                  "--security-opt=no-new-privileges", "--memory=2500m",
                  "--memory-swap=2500m", "--cpus=2.5", "--pids-limit=256",
-                 "--tmpfs", "/tmp:size=1024m", "-e", "MARKET_LENS_SYNTHETIC_LOAD_PROOF=1",
+                 "--tmpfs", "/tmp:size=1024m", "--tmpfs", "/app/data:size=64m",
+                 "--tmpfs", "/app/charts:size=128m", "--tmpfs", "/app/.yfinance-cache:size=64m",
+                 "-e", "MPLCONFIGDIR=/tmp/matplotlib", "-e", "XDG_CACHE_HOME=/tmp/.cache",
+                 "-e", "MARKET_LENS_SYNTHETIC_LOAD_PROOF=1",
                  tag, "sh", "-c", script],
                 check=True, timeout=210,
             )
