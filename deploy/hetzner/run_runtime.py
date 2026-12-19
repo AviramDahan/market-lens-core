@@ -493,7 +493,9 @@ def execute_staged_monitor() -> None:
             if heartbeat["status"] == "MONITOR_DEGRADED":
                 report_runtime_alert("monitor", "MONITOR_DEGRADED")
             if changed:
-                worker(["python", "deploy/hetzner/postprocess.py"], timeout=180, stage=stage)
+                # The staged READY record binds the finalized bytes; never compact again.
+                worker(["python", "deploy/hetzner/postprocess.py", "--finalized-tracker"],
+                       timeout=180, stage=stage)
             writer_phase("PROMOTION")
             stage.publish(REPO, STATE, TRACKER, before, result)
             if not changed:

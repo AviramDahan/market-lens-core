@@ -261,11 +261,30 @@ def test_monitor_keeps_survivor_and_exact_journals(
         again.close()
 
 
-def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path):
+def add_holdings_table(book):
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    ws = book["Open Positions"]
+    table = Table(displayName="HoldingsFixture", ref="A1:O3")
+    table._initialise_columns()
+    for index, column in enumerate(table.tableColumns, 1):
+        cell = ws.cell(1, index)
+        cell.value = cell.value or f"Fixture column {index}"
+        column.name = cell.value
+    table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+    ws.add_table(table)
+    return table
+
+
+@pytest.mark.parametrize("with_table", [False, True])
+def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path, with_table):
     c = isolated
     tracker(c.path, ["EXIT", "KEEP"])
     book = load_workbook(c.path)
     decorate(book)
+    if with_table:
+        table = add_holdings_table(book)
+        headers = [column.name for column in table.tableColumns]
     from app.strategy import StrategyDecision
     boundary = scanner.ensure_agent_columns(book)
     positions = scanner.read_open_positions(book)
@@ -283,6 +302,8 @@ def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path):
 
     book = load_workbook(c.path)
     assert_decorated(book)
+    if with_table:
+        assert book["Open Positions"].tables["HoldingsFixture"].ref == "A1:O3"
     assert monitor._hold_totals(book, 1000) == (840, 200, 20, 1)
     boundary = scanner.ensure_agent_columns(book)
     positions = scanner.read_open_positions(book)
@@ -301,6 +322,12 @@ def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path):
         assert_decorated(book)
         assert not book["Open Positions"]["A2"].value
         assert book["Open Positions"]["A4"].value == "EXIT"
+        if with_table:
+            table = book["Open Positions"].tables["HoldingsFixture"]
+            assert table.ref == table.autoFilter.ref == "A1:O4"
+            assert table.displayName == "HoldingsFixture"
+            assert table.tableStyleInfo.name == "TableStyleMedium2" and table.tableStyleInfo.showRowStripes
+            assert [column.name for column in table.tableColumns] == headers
         assert json.loads(book["Open Positions"]["R4"].value)["trade_id"] == "fresh-identity"
         assert not monitor.read_open_positions(book)["EXIT"]["partial_taken"]
         assert monitor._hold_totals(book, 1000) == (640, 400, 40, 2)
@@ -312,6 +339,7 @@ def test_scanner_buys_append_after_surviving_physical_tail(isolated, tmp_path):
 @pytest.mark.parametrize("issue", [
     "unknown", "duplicate_id", "missing_buy", "bad_cash", "retired_extras",
     "inactive", "cash_row", "merged", "managed_formula", "missing_holding",
+    "table_formula", "table_sort", "table_filter",
 ])
 def test_unsupported_layout_never_replaces_tracker_or_outbox(isolated, monkeypatch, issue):
     c = isolated
@@ -336,6 +364,17 @@ def test_unsupported_layout_never_replaces_tracker_or_outbox(isolated, monkeypat
         sheet.merge_cells("S3:T3")
     elif issue == "managed_formula":
         sheet["N3"] = "=A3"
+    elif issue.startswith("table_"):
+        from openpyxl.worksheet.filters import SortState
+        from openpyxl.worksheet.table import TableFormula
+
+        table = add_holdings_table(book)
+        if issue == "table_formula":
+            table.tableColumns[0].calculatedColumnFormula = TableFormula(attr_text="1+1")
+        elif issue == "table_sort":
+            table.sortState = SortState(ref=table.ref)
+        else:
+            table.autoFilter.add_filter_column(0, ["KEEP"])
     else:
         sheet.delete_rows(3)
     book.save(c.path)
