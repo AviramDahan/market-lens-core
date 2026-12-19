@@ -531,8 +531,26 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
                       "fixture", None, None, None, metadata])
     wb["Trade Log"].append([entry, "BUY_SIMULATED", "QA", 100, None, 2, 1, 200, 0, 200, 0,
                             95, 110, 120, 10, None, None, None, None, metadata, "qa-1"])
+    load_proof = os.getenv("MARKET_LENS_SYNTHETIC_LOAD_PROOF") == "1" and mode == "event"
+    if load_proof:
+        from random import Random
+        from zipfile import ZipFile
+
+        rng = Random(37)
+        history = wb.create_sheet("Synthetic Retained Scan History")
+        for _ in range(18_000):
+            history.append([rng.randbytes(48).hex() + "x" * 920 for _ in range(16)])
     wb.save(tracker)
     wb.close()
+    if load_proof:
+        with ZipFile(tracker) as archive:
+            expanded = sum(info.file_size for info in archive.infolist())
+        compressed = tracker.stat().st_size
+        assert 15 * 1024**2 < compressed < retention.DEFAULT_TRACKER_REWRITE_BYTES
+        assert expanded > 256 * 1024**2
+        print(f"SYNTHETIC_XLSX compressed_bytes={compressed} expanded_bytes={expanded}")
+        monkeypatch.setenv("MARKET_LENS_WORKBOOK_REWRITE_BYTES", str(retention.DEFAULT_TRACKER_REWRITE_BYTES))
+        monkeypatch.setenv("MARKET_LENS_WORKBOOK_HARD_LIMIT_BYTES", str(retention.DEFAULT_TRACKER_HARD_LIMIT_BYTES))
     before = tracker.read_bytes()
     backend = checkpoint.Checkpoints(repo, state, store=FakeStore(tmp_path / "fake-archive"))
     for module in (checkpoint, fence, runtime):
@@ -577,6 +595,9 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
                 _write_json(stage.outbox, {**payload, **patch})
             return
         assert command == ["python", "deploy/hetzner/postprocess.py", "--finalized-tracker"]
+        if load_proof:
+            finalized_hash = hashlib.sha256(stage.book.read_bytes()).hexdigest()
+            assert json.loads(stage.outbox.read_text())["tracker_after"] == finalized_hash
         if mode == "interrupted":
             raise RuntimeError("interrupted after evaluation")
         monkeypatch.setattr(postprocess, "Path", lambda _: stage.root)
@@ -590,7 +611,7 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
                                str(size if mode == "hard_limit" else size + 1))
             monkeypatch.setattr(retention, "_publish_workbook", forbidden)
         postprocess.main(finalized_tracker="--finalized-tracker" in command)
-        if mode == "rewrite_threshold":
+        if mode == "rewrite_threshold" or load_proof:
             assert hashlib.sha256(stage.book.read_bytes()).hexdigest() == finalized_hash
         if mode == "changed_book":
             stage.book.write_bytes(stage.book.read_bytes() + b"postprocess changed candidate")
@@ -680,6 +701,14 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
         envelope = json.loads(canonical.read_text())
         assert envelope["delivery_state"] == "READY"
         assert envelope["tracker_after"] == hashlib.sha256(tracker.read_bytes()).hexdigest()
+        if load_proof:
+            reopened = load_workbook(tracker, read_only=True)
+            try:
+                assert reopened["Synthetic Retained Scan History"].max_row == 18_000
+                assert reopened["Open Positions"]["E2"].value == 1
+            finally:
+                reopened.close()
+            print("SYNTHETIC_READY_SHA_AND_REOPEN=PASS")
         if mode == "rewrite_threshold":
             assert envelope["tracker_after"] == finalized_hash
         assert calls == ["agent/position_monitor.py", "deploy/hetzner/postprocess.py"]
