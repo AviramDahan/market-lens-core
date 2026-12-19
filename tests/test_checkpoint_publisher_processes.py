@@ -504,11 +504,12 @@ def test_isolated_monitor_child_cannot_overwrite_a_new_lock_owner(tmp_path):
 @pytest.mark.parametrize("mode", [
     "hold", "event", "bad_outbox", "bad_dashboard", "interrupted", "stale",
     "before_replace", "after_replace", "rollback", "changed_book", "claimed",
+    "rewrite_threshold", "hard_limit",
 ])
 def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, monkeypatch, mode):
     from openpyxl import Workbook, load_workbook
     from agent import position_monitor as monitor
-    from app import agent_dashboard as dashboard
+    from app import agent_dashboard as dashboard, workbook_retention as retention
     from deploy.hetzner import archive_checkpoint as checkpoint, local_write_fence as fence
     from deploy.hetzner import postprocess, run_runtime as runtime, staged_monitor
 
@@ -554,10 +555,12 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
         return monitor.MonitorResult("QA", "EVENT", 110, event)
 
     calls = []
+    finalized_hash = None
 
     def worker(command, *, timeout, stage):
+        nonlocal finalized_hash
         _assert_locked(state / "writer.lock")
-        calls.append(command[-1])
+        calls.append(command[1])
         assert tracker.read_bytes() == before
         assert not (state / "monitor/latest_status.json").exists()
         assert not (state / "outbox/monitor.json").exists()
@@ -573,11 +576,22 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
                 patch = {"run_id": "old"} if mode == "bad_outbox" else {"attempt_id": "prior"}
                 _write_json(stage.outbox, {**payload, **patch})
             return
-        assert command[-1] == "deploy/hetzner/postprocess.py"
+        assert command == ["python", "deploy/hetzner/postprocess.py", "--finalized-tracker"]
         if mode == "interrupted":
             raise RuntimeError("interrupted after evaluation")
         monkeypatch.setattr(postprocess, "Path", lambda _: stage.root)
-        postprocess.main()
+        if mode in {"rewrite_threshold", "hard_limit"}:
+            size = stage.book.stat().st_size
+            assert len(before) < size
+            finalized_hash = hashlib.sha256(stage.book.read_bytes()).hexdigest()
+            assert json.loads(stage.outbox.read_text())["tracker_after"] == finalized_hash
+            monkeypatch.setenv("MARKET_LENS_WORKBOOK_REWRITE_BYTES", str(size))
+            monkeypatch.setenv("MARKET_LENS_WORKBOOK_HARD_LIMIT_BYTES",
+                               str(size if mode == "hard_limit" else size + 1))
+            monkeypatch.setattr(retention, "_publish_workbook", forbidden)
+        postprocess.main(finalized_tracker="--finalized-tracker" in command)
+        if mode == "rewrite_threshold":
+            assert hashlib.sha256(stage.book.read_bytes()).hexdigest() == finalized_hash
         if mode == "changed_book":
             stage.book.write_bytes(stage.book.read_bytes() + b"postprocess changed candidate")
         if mode == "bad_dashboard":
@@ -623,7 +637,11 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
     interrupted = mode in {"before_replace", "after_replace"}
     if interrupted or mode == "rollback":
         monkeypatch.setattr(os, "replace", interrupted_replace)
-    expected = {"event": "delivery deliberately withheld", "bad_outbox": "outbox differs",
+    successful_event = mode in {"event", "rewrite_threshold"}
+    expected = {"event": "delivery deliberately withheld",
+                "rewrite_threshold": "delivery deliberately withheld",
+                "hard_limit": "Finalized tracker exceeds or meets the hard limit",
+                "bad_outbox": "outbox differs",
                 "changed_book": "outbox differs", "claimed": "outbox differs",
                 "rollback": "summary publication failed",
                 "bad_dashboard": "dashboard identity", "interrupted": "interrupted after",
@@ -639,7 +657,7 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
             runtime.main()
     assert not list(state.glob("monitor-stage-*"))
     assert not (state / "monitor/latest_persisted.json").exists()
-    assert (state / "monitor/latest_status.json").exists() == (mode in {"hold", "event"})
+    assert (state / "monitor/latest_status.json").exists() == (mode == "hold" or successful_event)
     if interrupted or mode == "rollback":
         assert (tracker.read_bytes() != before) == (mode == "after_replace")
         evidence = canonical.read_bytes()
@@ -657,11 +675,13 @@ def test_isolated_monitor_uses_private_inputs_and_host_only_promotion(tmp_path, 
             monitor.send_notification_outbox(canonical)
         assert canonical.read_bytes() == evidence
         return
-    assert canonical.exists() == (mode == "event")
-    if mode == "event":
+    assert canonical.exists() == successful_event
+    if successful_event:
         envelope = json.loads(canonical.read_text())
         assert envelope["delivery_state"] == "READY"
         assert envelope["tracker_after"] == hashlib.sha256(tracker.read_bytes()).hexdigest()
+        if mode == "rewrite_threshold":
+            assert envelope["tracker_after"] == finalized_hash
         assert calls == ["agent/position_monitor.py", "deploy/hetzner/postprocess.py"]
         assert not (backend.root / "local_write.json").exists()
         assert backend.receipt()["manifest"] != baseline["manifest"]
