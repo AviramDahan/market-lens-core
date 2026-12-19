@@ -10,6 +10,8 @@ import math
 from collections import Counter
 from typing import Any
 
+from openpyxl.utils.cell import get_column_letter, range_boundaries
+
 from app.holding_guard import UnsafeHoldings, invalid_holding_rows
 from app.journal_evidence import (
     BUY, EVENTS, LOG, TERMINAL, TP1, JournalIndex, State, _identities, _quantity,
@@ -134,13 +136,34 @@ def _indexed(rows, trade_rows, event_rows, quantities):
     return lots
 
 
+def _holding_table(ws):
+    if ws.merged_cells.ranges or ws.auto_filter.ref or ws.protection.sheet or len(ws.tables) > 1:
+        raise UnverifiedLayout("Unsupported structured holding layout")
+    if not ws.tables:
+        return None
+    table = next(iter(ws.tables.values()))
+    left, top, right, bottom = range_boundaries(table.ref)
+    filter_ = table.autoFilter
+    if ((left, top) != (1, 1) or right > len(FIELDS) or bottom < 2
+            or table.headerRowCount != 1 or table.totalsRowCount or table.totalsRowShown
+            or table.connectionId is not None or table.tableType not in (None, "worksheet")
+            or table.sortState or vars(table).get("extLst")
+            or (filter_ is not None and (filter_.ref != table.ref or filter_.filterColumn or filter_.sortState))
+            or len(table.tableColumns) != right
+            or any(column.name != ws.cell(1, index).value or column.calculatedColumnFormula
+                   or column.totalsRowFormula or column.totalsRowFunction or column.xmlColumnPr
+                   or column.queryTableFieldId is not None
+                   for index, column in enumerate(table.tableColumns, 1))):
+        raise UnverifiedLayout("Unsupported holding table metadata")
+    return table, right, bottom
+
+
 def write_open_positions(
     wb: Any, positions: dict[str, dict[str, Any]], *, boundary: tuple[int, int], monitor: bool = False,
 ) -> None:
     """First prove the entire layout and both projections, then edit only owned cells."""
     ws = wb[OPEN]
-    if ws.tables or ws.merged_cells.ranges or ws.auto_filter.ref or ws.protection.sheet:
-        raise UnverifiedLayout("Structured holding ranges need a dedicated migration")
+    table_layout = _holding_table(ws)
     old_rows = list(ws.iter_rows(min_row=2, values_only=True))
     trade_rows = list(wb[LOG].iter_rows(min_row=2, values_only=True))
     event_rows = (list(wb[EVENTS].iter_rows(min_row=2, values_only=True))
@@ -161,6 +184,8 @@ def write_open_positions(
             raise UnverifiedLayout("Monitor journals disagree")
     previous, current = _ledger(trade_rows, log_end)
     original = _indexed(old_rows, trade_rows[:log_end-1], event_rows[:events_end-1], previous)
+    if table_layout and any(number > table_layout[2] for number, _ in original.values()):
+        raise UnverifiedLayout("Existing holdings fall outside the holding table")
     desired = []
     for symbol, position in positions.items():
         if symbol != position["ticker"]:
@@ -181,7 +206,7 @@ def write_open_positions(
                     or any(cell.comment or cell.hyperlink for cell in cells)):
                 raise UnverifiedLayout(f"Cannot safely retire annotated row {number}")
             edits.append((number, (None,) * 18))
-    tail = ws.max_row
+    original_tail = tail = ws.max_row
     for trade, (_, values) in proposed.items():
         if trade in original:
             number = original[trade][0]
@@ -191,6 +216,14 @@ def write_open_positions(
         edits.append((number, values))
     if tail > 1048576:
         raise UnverifiedLayout("Holding sheet is full")
+
+    if table_layout and tail > original_tail:
+        table, right, bottom = table_layout
+        # Preserve the table identity and existing range; include rows appended at the tail.
+        if tail > bottom:
+            table.ref = f"A1:{get_column_letter(right)}{tail}"
+            if table.autoFilter is not None:
+                table.autoFilter.ref = table.ref
 
     for number, values in edits:
         for column, value in enumerate(values, 1):

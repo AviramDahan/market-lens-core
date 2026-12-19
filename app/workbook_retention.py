@@ -124,8 +124,9 @@ def enforce_tracker_size(
     rewrite_bytes: int | None = None,
     hard_limit_bytes: int | None = None,
     max_rows: int | None = None,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
-    """Rewrite an oversized tracker and fail before GitHub rejects the push."""
+    """Enforce the hard limit; never rewrite a tracker already bound to an outbox."""
     rewrite_at = rewrite_bytes or _env_int(
         "MARKET_LENS_WORKBOOK_REWRITE_BYTES",
         DEFAULT_TRACKER_REWRITE_BYTES,
@@ -142,6 +143,10 @@ def enforce_tracker_size(
         "rewritten": False,
         "hard_limit": hard_limit,
     }
+    if validate_only:
+        if size_before >= hard_limit:
+            raise RuntimeError("Finalized tracker exceeds or meets the hard limit; refusing persistence")
+        return result
     if size_before < min(rewrite_at, hard_limit):
         return result
 
