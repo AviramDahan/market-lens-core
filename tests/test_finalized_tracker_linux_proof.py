@@ -1,6 +1,8 @@
-"""Proof-only gate for the #37 draft on the public, standard Linux runner."""
+"""Proof-only gates on the standard Linux runner, with no cross-run cache."""
+import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -12,12 +14,21 @@ def test_finalized_tracker_at_worker_limits(tmp_path, capsys):
         os.getenv("GITHUB_EVENT_NAME"), os.getenv("GITHUB_HEAD_REF"),
         os.getenv("GITHUB_BASE_REF"), os.getenv("GITHUB_JOB"),
     )
-    if scope != (
+    original = (
         "AviramDahan/market-lens-core", "github-hosted", "pull_request",
         "dot/validate-finalized-monitor-tracker-20261219",
         "dot/reserve-staged-monitor-alert-20261213", "source-qa",
-    ):
-        pytest.skip("Only the #37 draft runs the resource proof")
+    )
+    benchmark = (*original[:3], "codex/marketlens-warm-proof", original[3], original[5])
+    if scope not in (original, benchmark):
+        pytest.skip("Only the designated drafts run the resource proof")
+    paired_builds = scope == benchmark
+    if paired_builds:
+        pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+        if (pr["head"]["repo"]["full_name"] != original[0]
+                or pr["base"]["repo"]["full_name"] != original[0]
+                or not pr["draft"]):
+            pytest.skip("The warm proof is limited to the same-repository draft")
 
     root = Path(__file__).resolve().parents[1]
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
@@ -47,11 +58,29 @@ exit "$rc"
     name = f"marketlens37-resource-proof-{sha[:12]}"
     with capsys.disabled():
         try:
-            subprocess.run(
-                ["docker", "build", "--build-arg", f"SOURCE_REVISION={sha}",
-                 "-t", tag, "-f", str(dockerfile), str(context)],
-                check=True, timeout=310,
-            )
+            build = ["docker", "build", "--build-arg", f"SOURCE_REVISION={sha}",
+                     "-t", tag, "-f", str(dockerfile), str(context)]
+            if paired_builds:
+                # Both invocations use the same base reference, Dockerfile, source and daemon.
+                # No cache is imported, exported, mounted into the workload, or shared across jobs.
+                def measured_build(no_cache):
+                    args = ["--progress=plain", "--no-cache"] if no_cache else ["--progress=plain"]
+                    started = time.monotonic()
+                    subprocess.run([*build[:2], *args, *build[2:]], check=True, timeout=310)
+                    elapsed = time.monotonic() - started
+                    image_id = subprocess.check_output(
+                        ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+                        text=True, timeout=15,
+                    ).strip()
+                    return elapsed, image_id
+
+                cold, cold_id = measured_build(True)
+                warm, warm_id = measured_build(False)
+                print(f"BUILD_CACHE_PROOF cold_s={cold:.2f} warm_s={warm:.2f} "
+                      f"cold_id={cold_id} warm_id={warm_id}", flush=True)
+                assert warm_id == cold_id
+            else:
+                subprocess.run(build, check=True, timeout=310)
             print(f"LOAD_PROOF tested_checkout={sha}", flush=True)
             subprocess.run(
                 ["docker", "run", "--name", name, "--rm", "--pull=never",
