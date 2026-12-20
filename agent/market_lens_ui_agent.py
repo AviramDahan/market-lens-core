@@ -109,13 +109,6 @@ class SetupResult:
     detector_diagnostics: list[dict[str, str]] | None = None
 
 
-@dataclass(frozen=True)
-class ChartRetentionSettings:
-    save_rejected_charts: bool
-    rejected_chart_limit: int
-    rejected_chart_min_score: float
-
-
 def main() -> None:
     settings = load_settings()
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -126,7 +119,8 @@ def main() -> None:
     CHART_DIR.mkdir(parents=True, exist_ok=True)
     DECISION_DIR.mkdir(parents=True, exist_ok=True)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    screenshot_path = SCREENSHOT_DIR / f"market_lens_agent_{run_id}.png"
+    failure_screenshot = SCREENSHOT_DIR / f"market_lens_agent_{run_id}.png"
+    screenshot_path: Path | None = None
     summary_path = SUMMARY_DIR / f"market_lens_agent_{run_id}.md"
     decision_path = DECISION_DIR / f"market_lens_agent_{run_id}.jsonl"
     runtime_path = RUNTIME_DIR / f"market_lens_agent_{run_id}.json"
@@ -201,10 +195,8 @@ def main() -> None:
                 warnings.append(issue)
                 log(issue)
                 scan_status = f"completed: {len(results)} results; {len(missing_tickers)} unavailable"
-            log("Saving screenshot")
-            phase_started = time.monotonic()
-            page.screenshot(path=str(screenshot_path), full_page=True)
-            mark_runtime_phase(runtime_metrics, "screenshot_seconds", phase_started)
+            if scan_tickers and not results:
+                screenshot_path = capture_failure_screenshot(page, failure_screenshot, runtime_metrics)
         except Exception as exc:
             message = str(exc)
             if is_auth_failure(message):
@@ -216,10 +208,8 @@ def main() -> None:
                 errors.append(message)
                 scan_status = "failed"
             log(f"Agent UI phase failed: {exc}")
-            try:
-                page.screenshot(path=str(screenshot_path), full_page=True)
-            except Exception:
-                pass
+            if not auth_failed:
+                screenshot_path = capture_failure_screenshot(page, failure_screenshot, runtime_metrics)
         finally:
             browser.close()
 
@@ -299,6 +289,17 @@ def mark_runtime_phase(metrics: dict[str, Any], key: str, started_at: float) -> 
     metrics[key] = round(time.monotonic() - started_at, 3)
 
 
+def capture_failure_screenshot(page: Page, destination: Path, metrics: dict[str, Any]) -> Path | None:
+    started = time.monotonic()
+    try:
+        page.screenshot(path=str(destination), full_page=True)
+    except Exception:
+        return None
+    finally:
+        mark_runtime_phase(metrics, "screenshot_seconds", started)
+    return destination if destination.is_file() else None
+
+
 def write_runtime_metrics(path: Path, metrics: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(metrics, indent=2, sort_keys=True, default=str), encoding="utf-8")
@@ -343,13 +344,6 @@ def env_bool(name: str, default: bool) -> bool:
         return default
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
-
-def chart_retention_settings() -> ChartRetentionSettings:
-    return ChartRetentionSettings(
-        save_rejected_charts=env_bool("MARKET_LENS_SAVE_REJECTED_CHARTS", False),
-        rejected_chart_limit=max(0, int(os.getenv("MARKET_LENS_REJECTED_CHART_LIMIT", "15"))),
-        rejected_chart_min_score=float(os.getenv("MARKET_LENS_REJECTED_CHART_MIN_SCORE", "0.40")),
-    )
 
 
 def is_auth_failure(message: str) -> bool:
@@ -1052,8 +1046,7 @@ def apply_chart_retention_policy(
     min_rr: float,
     open_position_tickers: set[str],
 ) -> None:
-    settings = chart_retention_settings()
-    selected = select_chart_tickers(pending, settings=settings, open_position_tickers=open_position_tickers)
+    selected = select_chart_tickers(pending, open_position_tickers=open_position_tickers)
     deadline = time.monotonic() + 120
     for result, _decision in pending:
         if result.ticker not in selected:
@@ -1073,57 +1066,15 @@ def apply_chart_retention_policy(
 def select_chart_tickers(
     pending: list[tuple[SetupResult, Decision]],
     *,
-    settings: ChartRetentionSettings,
     open_position_tickers: set[str] | None = None,
 ) -> set[str]:
-    open_position_tickers = open_position_tickers or set()
-    selected: set[str] = set()
-    rejected_candidates: list[tuple[float, str]] = []
-    always_actions = {
-        "BUY_SIMULATED",
-        "HOLD",
-        "WATCH_READY",
-        "TAKE_PARTIAL_PROFIT",
-        "TAKE_PROFIT",
-        "EXIT_STOP",
+    held = open_position_tickers or set()
+    trade_actions = {"BUY_SIMULATED", "TAKE_PARTIAL_PROFIT", "TAKE_PROFIT", "EXIT_STOP"}
+    return {
+        result.ticker
+        for result, decision in pending
+        if result.ticker in held or str(decision.action or "").upper() in trade_actions
     }
-
-    for result, decision in pending:
-        ticker = result.ticker
-        action = str(decision.action or "").upper()
-        decision_json = decision.decision_json or {}
-        if (
-            action in always_actions
-            or is_watch_ready_payload(action, decision_json, decision.feedback)
-            or str(decision_json.get("entry_eligibility_status") or "").upper()
-            == "QUALIFIED_CAPITAL_BLOCKED"
-            or ticker in open_position_tickers
-        ):
-            selected.add(ticker)
-            continue
-        if action not in {"WATCH", "SKIP"}:
-            continue
-        setup_type = str(decision_json.get("setup_type") or result.setup_type or "")
-        if setup_type == "No Trade":
-            continue
-        setup_score = float(decision_json.get("setup_score") or result.score or 0)
-        if setup_score < settings.rejected_chart_min_score:
-            continue
-        if str(decision_json.get("sector_regime") or "").upper() == "WEAK":
-            continue
-        net_rr = parse_optional_float(decision_json.get("net_rr"))
-        if net_rr is not None and net_rr < 0.80:
-            continue
-        rank = float(decision_json.get("final_display_score") or setup_score)
-        if settings.save_rejected_charts:
-            selected.add(ticker)
-        else:
-            rejected_candidates.append((rank, ticker))
-
-    if not settings.save_rejected_charts and settings.rejected_chart_limit:
-        rejected_candidates.sort(reverse=True)
-        selected.update(ticker for _rank, ticker in rejected_candidates[: settings.rejected_chart_limit])
-    return selected
 
 
 def persist_chart_image(
@@ -1234,7 +1185,7 @@ def update_workbook(
     settings: Settings,
     run_id: str,
     results: list[SetupResult],
-    screenshot_path: Path,
+    screenshot_path: Path | None,
     summary_path: Path,
     decision_path: Path,
     errors: list[str],
@@ -2455,7 +2406,7 @@ def append_trade_log_row(
     result: SetupResult,
     decision: Decision,
     usd_ils: float,
-    screenshot_path: Path,
+    screenshot_path: Path | None,
 ) -> None:
     ws = wb["Trade Log"]
     row = next_row(ws)
@@ -2477,7 +2428,7 @@ def append_trade_log_row(
     ws.cell(row, 14, exit_plan.get("target_2") if is_exit else result.target_2)
     ws.cell(row, 15, decision.risk_ils)
     ws.cell(row, 16, decision.feedback)
-    ws.cell(row, 17, str(screenshot_path))
+    ws.cell(row, 17, str(screenshot_path) if screenshot_path else "")
     ws.cell(row, 18, result.chart_url)
     ws.cell(row, 19, result.selection_context)
     ws.cell(row, 20, decision_json_text(decision))
@@ -2508,7 +2459,7 @@ def position_from_buy(
     decision: Decision,
     usd_ils: float,
     timestamp: str,
-    screenshot_path: Path,
+    screenshot_path: Path | None,
 ) -> dict[str, Any]:
     entry = decision.execution_price or result.current_price
     exposure = decision.quantity * result.current_price * usd_ils
@@ -2528,7 +2479,7 @@ def position_from_buy(
         "exposure_ils": round(exposure, 2),
         "risk_ils": round(risk, 2),
         "notes": decision.feedback,
-        "screenshot": str(screenshot_path),
+        "screenshot": str(screenshot_path) if screenshot_path else "",
         "chart_url": result.chart_url,
         "selection_context": result.selection_context,
         "decision_json": decision_json_text(decision),
@@ -2713,7 +2664,7 @@ def append_update_log(
     open_risk: float,
     open_positions: int,
     summary_path: Path,
-    screenshot_path: Path,
+    screenshot_path: Path | None,
     decision_path: Path,
 ) -> None:
     ws = wb["Update Log"]
@@ -2729,7 +2680,7 @@ def append_update_log(
     ws.cell(row, 8, open_risk)
     ws.cell(row, 9, open_positions)
     ws.cell(row, 10, str(summary_path))
-    ws.cell(row, 11, str(screenshot_path))
+    ws.cell(row, 11, str(screenshot_path) if screenshot_path else "")
     ws.cell(row, 12, str(decision_path))
 
 
@@ -2741,7 +2692,7 @@ def write_summary(
     scan_status: str,
     results: list[SetupResult],
     decisions: dict[str, Decision],
-    screenshot_path: Path,
+    screenshot_path: Path | None,
     summary_path: Path,
     workbook_context: dict[str, Any],
     errors: list[str],
@@ -2798,7 +2749,7 @@ def write_summary(
         f"Remaining available budget: {workbook_context['remaining_budget']:.2f} {workbook_context['currency']}",
         f"Total open risk: {workbook_context['open_risk']:.2f} {workbook_context['currency']}",
         excel_line,
-        f"Screenshot saved: {screenshot_path}",
+        f"Failure screenshot: {screenshot_path or 'not saved'}",
         decision_line,
         runtime_line,
         f"Daily summary saved: {workbook_context.get('daily_summary_path') or 'skipped'}",
