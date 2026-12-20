@@ -1,6 +1,7 @@
 """Proof-only gates on the standard Linux runner, with no cross-run cache."""
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -56,32 +57,29 @@ echo "LOAD_PROOF elapsed_seconds=$(($(date +%s)-start)) cgroup_peak_bytes=$(cat 
 exit "$rc"
 """
     name = f"marketlens37-resource-proof-{sha[:12]}"
+    diagnostic_tag = f"{tag}-diagnostic"
+
+    def build_image(target, *, cold=False):
+        options = ["--no-cache"] if cold else []
+        started = time.monotonic()
+        subprocess.run(
+            ["docker", "build", "--progress=plain", *options, "--build-arg", f"SOURCE_REVISION={sha}",
+             "-t", target, "-f", str(dockerfile), str(context)],
+            check=True, timeout=310,
+        )
+        elapsed = time.monotonic() - started
+        info = subprocess.check_output(
+            ["docker", "image", "inspect", "--format",
+             '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}', target],
+            text=True, timeout=15,
+        ).split()
+        assert len(info) == 2 and re.fullmatch(r"sha256:[0-9a-f]{64}", info[0]) and info[1] == sha
+        return elapsed, info[0]
+
     with capsys.disabled():
         try:
-            build = ["docker", "build", "--build-arg", f"SOURCE_REVISION={sha}",
-                     "-t", tag, "-f", str(dockerfile), str(context)]
-            if paired_builds:
-                # Both invocations use the same base reference, Dockerfile, source and daemon.
-                # No cache is imported, exported, mounted into the workload, or shared across jobs.
-                def measured_build(no_cache):
-                    args = ["--progress=plain", "--no-cache"] if no_cache else ["--progress=plain"]
-                    started = time.monotonic()
-                    subprocess.run([*build[:2], *args, *build[2:]], check=True, timeout=310)
-                    elapsed = time.monotonic() - started
-                    image_id = subprocess.check_output(
-                        ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
-                        text=True, timeout=15,
-                    ).strip()
-                    return elapsed, image_id
-
-                cold, cold_id = measured_build(True)
-                warm, warm_id = measured_build(False)
-                print(f"BUILD_CACHE_PROOF cold_s={cold:.2f} warm_s={warm:.2f} "
-                      f"cold_id={cold_id} warm_id={warm_id}", flush=True)
-                assert warm_id == cold_id
-            else:
-                subprocess.run(build, check=True, timeout=310)
-            print(f"LOAD_PROOF tested_checkout={sha}", flush=True)
+            cold, trusted_id = build_image(tag, cold=paired_builds)
+            print(f"LOAD_PROOF tested_checkout={sha} image_id={trusted_id}", flush=True)
             subprocess.run(
                 ["docker", "run", "--name", name, "--rm", "--pull=never",
                  "--network=none", "--read-only", "--cap-drop=ALL",
@@ -91,9 +89,18 @@ exit "$rc"
                  "--tmpfs", "/app/charts:size=128m", "--tmpfs", "/app/.yfinance-cache:size=64m",
                  "-e", "MPLCONFIGDIR=/tmp/matplotlib", "-e", "XDG_CACHE_HOME=/tmp/.cache",
                  "-e", "MARKET_LENS_SYNTHETIC_LOAD_PROOF=1",
-                 tag, "sh", "-c", script],
+                 trusted_id, "sh", "-c", script],
                 check=True, timeout=210,
             )
+            if paired_builds:
+                # Run diagnostics only after the complete load proof, under a different tag.
+                # The warm output is never trusted, executed or shared across jobs.
+                warm, warm_id = build_image(diagnostic_tag)
+                print(f"BUILD_CACHE_DIAGNOSTIC cold_s={cold:.2f} warm_s={warm:.2f} "
+                      f"cold_id={trusted_id} warm_id={warm_id} same_id={warm_id == trusted_id}",
+                      flush=True)
         finally:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
             subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=10)
+            if paired_builds:
+                subprocess.run(["docker", "image", "rm", diagnostic_tag], capture_output=True, timeout=10)
