@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from agent.market_lens_ui_agent import (
-    ChartRetentionSettings,
+    capture_failure_screenshot,
     Decision,
     SetupResult,
     build_agent_scan_tickers,
@@ -1236,10 +1236,14 @@ def test_cooldown_exception_requires_different_setup() -> None:
     assert cooldown["cooldown_exception_used"] is False
 
 
-def test_chart_retention_keeps_actionable_and_limited_debug_charts() -> None:
+def test_chart_retention_keeps_only_executed_trade_actions() -> None:
     selected = select_chart_tickers(
         [
             chart_candidate("BUY", "BUY_SIMULATED", score=0.50),
+            chart_candidate("HOLD_WITHOUT_POSITION", "HOLD", score=0.50),
+            chart_candidate("PARTIAL_EXIT", "TAKE_PARTIAL_PROFIT", score=0.50),
+            chart_candidate("TP_EXIT", "TAKE_PROFIT", score=0.50),
+            chart_candidate("SL_EXIT", "EXIT_STOP", score=0.50),
             chart_candidate("READY", "WATCH_READY", score=0.45),
             chart_candidate("TOP1", "WATCH", score=0.70),
             chart_candidate("TOP2", "SKIP", score=0.65),
@@ -1249,39 +1253,32 @@ def test_chart_retention_keeps_actionable_and_limited_debug_charts() -> None:
             chart_candidate("NOTRADE", "SKIP", score=0.90, setup_type="No Trade"),
             chart_candidate("BADRR", "WATCH", score=0.90, net_rr=0.30),
         ],
-        settings=ChartRetentionSettings(
-            save_rejected_charts=False,
-            rejected_chart_limit=2,
-            rejected_chart_min_score=0.40,
-        ),
         open_position_tickers=set(),
     )
-    assert selected == {"BUY", "READY", "TOP1", "TOP2"}
+    assert selected == {"BUY", "PARTIAL_EXIT", "TP_EXIT", "SL_EXIT"}
 
 
 def test_chart_retention_keeps_open_position_chart() -> None:
     selected = select_chart_tickers(
         [chart_candidate("OPEN", "WATCH", score=0.10, setup_type="No Trade")],
-        settings=ChartRetentionSettings(False, 0, 0.40),
         open_position_tickers={"OPEN"},
     )
     assert selected == {"OPEN"}
 
 
-def test_chart_retention_keeps_watch_ready_payload_even_when_action_is_watch() -> None:
+def test_chart_retention_does_not_keep_watch_ready_payload() -> None:
     setup, decision = chart_candidate("STAGED", "WATCH", score=0.45, net_rr=1.8)
     decision.decision_json["warnings"] = ["WATCH_READY: staged outside regular market hours"]
 
     selected = select_chart_tickers(
         [(setup, decision)],
-        settings=ChartRetentionSettings(False, 0, 0.40),
         open_position_tickers=set(),
     )
 
-    assert selected == {"STAGED"}
+    assert selected == set()
 
 
-def test_chart_retention_keeps_qualified_capital_blocked_alert_chart() -> None:
+def test_chart_retention_does_not_keep_qualified_capital_blocked_alert_chart() -> None:
     setup, decision = chart_candidate("CAPITAL", "WATCH", score=0.45, net_rr=2.1)
     decision.decision_json.update(
         {
@@ -1294,11 +1291,22 @@ def test_chart_retention_keeps_qualified_capital_blocked_alert_chart() -> None:
     )
     selected = select_chart_tickers(
         [(setup, decision)],
-        settings=ChartRetentionSettings(False, 0, 0.90),
         open_position_tickers=set(),
     )
 
-    assert selected == {"CAPITAL"}
+    assert selected == set()
+
+
+def test_failure_screenshot_only_returns_existing_file(tmp_path) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = tmp_path / "failure.png"
+    metrics = {}
+    assert capture_failure_screenshot(SimpleNamespace(screenshot=lambda **_: None), path, metrics) is None
+    page = SimpleNamespace(screenshot=lambda path, **_: Path(path).touch())
+    assert capture_failure_screenshot(page, path, metrics) == path
+    assert metrics["screenshot_seconds"] >= 0
 
 
 def test_candidate_risk_evidence_reuses_snapshot_without_changing_active_selection(monkeypatch) -> None:
