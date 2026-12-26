@@ -13,6 +13,7 @@ from .github_archive import GitHubArchive
 from .notify_ops import env_value, send_runtime_alert
 from .schedule import NY, scanner_slots
 from .sqlite_persistence import snapshot
+from app.runtime_health import monitor_runtime_status, read_status
 
 STATE = Path("/home/trader/market-lens-runtime-state")
 LIVE = Path("/home/trader/market-lens-runtime")
@@ -155,6 +156,14 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
     record["scheduled_persistence_ok"] = health
     incident(incidents, "scan", health, "SCAN_PERSISTENCE_STALE",
              "SCAN_PERSISTENCE_RECOVERED", alert=alert)
+    monitor_status = monitor_runtime_status(read_status(state / "health/monitor.json"),
+                                            read_status(state / "monitor/latest_status.json"), now)
+    monitor_healthy = (True if monitor_status == "SUCCEEDED" else False if monitor_status in
+                       {"FAILED", "STALE_RUNNING", "MISSED_SCHEDULE", "UNREADABLE", "DEGRADED"} else None)
+    record["scheduled_monitor_status"] = monitor_status
+    record["scheduled_monitor_ok"] = monitor_healthy
+    incident(incidents, "monitor", monitor_healthy, "MONITOR_PERSISTENCE_STALE",
+             "MONITOR_PERSISTENCE_RECOVERED", alert=alert)
     cold.atomic_json(path, record)
     backup = record.get("setup_backup")
     local = now.astimezone(NY)
@@ -184,5 +193,6 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
     incident(incidents, "backup", bool(fresh), "SQLITE_BACKUP_STALE", alert=alert)
     cold.atomic_json(path, record)
     return {key: record.get(key) for key in
-            ("scheduled_persistence_ok", "free_bytes", "days_to_reserve", "backup_error", "incidents")} | {
+            ("scheduled_persistence_ok", "scheduled_monitor_status", "scheduled_monitor_ok",
+             "free_bytes", "days_to_reserve", "backup_error", "incidents")} | {
                 "sqlite_backup_verified_at": backup["receipt"]["verified_at"] if backup else None}

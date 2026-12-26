@@ -106,3 +106,53 @@ def test_non_host_deployments_are_unchanged(monkeypatch):
     original = copy.deepcopy(data)
     merge_runtime_health(data, now=NOW)
     assert data == original
+
+
+def test_monitor_stale_success_raises_attention_and_no_event_recovers(health_root, monkeypatch):
+    now = NOW + timedelta(hours=3)
+    beat = health_root / "latest_status.json"
+    monkeypatch.setenv("MARKET_LENS_MONITOR_HEARTBEAT_PATH", str(beat))
+    old = now - timedelta(days=2)
+    record_attempt(health_root, "scanner", "SUCCEEDED", started_at=now.isoformat(), now=now)
+    record_attempt(health_root, "monitor", "SUCCEEDED", started_at=old.isoformat(), now=old)
+    data = dashboard(now.isoformat())
+    merge_runtime_health(data, now=now)
+    assert data["system_health"]["runtime_components"]["monitor"]["status"] == "MISSED_SCHEDULE"
+    assert data["system_health"]["status"] == "attention"
+    record_attempt(health_root, "monitor", "RUNNING", started_at=now.isoformat(), now=now)
+    merge_runtime_health(data, now=now + timedelta(minutes=6))
+    assert data["system_health"]["runtime_components"]["monitor"]["status"] == "RUNNING"
+    assert data["system_health"]["runtime_components"]["monitor"]["recovery_pending"] is True
+    assert data["system_health"]["status"] == "attention"
+    record_attempt(health_root, "monitor", "SUCCEEDED", started_at=now.isoformat(), now=now+timedelta(minutes=7))
+    beat.write_text(json.dumps({"timestamp": now.isoformat(), "status": "MONITOR_OK",
+                               "positions_failed": 0, "event_count": 0}))
+    merge_runtime_health(data, now=now + timedelta(minutes=7))
+    assert data["system_health"]["runtime_components"]["monitor"]["status"] == "SUCCEEDED"
+    assert data["system_health"]["status"] == "ok"
+
+
+def test_monitor_grace_and_invalid_degraded_running_evidence():
+    from app.runtime_health import monitor_runtime_status
+    now = datetime(2026, 12, 24, 14, 40, tzinfo=timezone.utc)
+    attempt = {"status": "SUCCEEDED", "started_at": now.isoformat(), "updated_at": now.isoformat()}
+    heartbeat = {"status": "MONITOR_OK", "timestamp": now.isoformat(), "positions_failed": 0}
+    assert monitor_runtime_status({}, {}, now) == "GRACE"
+    assert monitor_runtime_status({}, {}, now+timedelta(minutes=10)) == "MISSED_SCHEDULE"
+    assert monitor_runtime_status(attempt, heartbeat, now) == "SUCCEEDED"
+    assert monitor_runtime_status(attempt, heartbeat | {"status": "MONITOR_DEGRADED"}, now) == "DEGRADED"
+    assert monitor_runtime_status(attempt, heartbeat | {"timestamp": "bad"}, now) == "UNREADABLE"
+    assert monitor_runtime_status(attempt | {"updated_at": (now+timedelta(minutes=1)).isoformat()}, heartbeat, now) == "UNREADABLE"
+    assert monitor_runtime_status(attempt, heartbeat, now+timedelta(hours=8)) == "NOT_DUE"
+    assert monitor_runtime_status(attempt, heartbeat, now+timedelta(days=2)) == "NOT_DUE"
+    assert monitor_runtime_status(attempt | {"status":"RUNNING"}, {}, now+timedelta(minutes=51)) == "STALE_RUNNING"
+    # Existing job runs outside early-close and on weekday holidays; no entry-calendar change.
+    assert monitor_runtime_status({}, {}, now+timedelta(hours=5)) == "MISSED_SCHEDULE"
+    assert monitor_runtime_status({}, {}, now+timedelta(days=1,hours=1)) == "MISSED_SCHEDULE"
+
+
+def test_future_scanner_success_is_not_fresh_evidence(health_root):
+    data = dashboard((NOW + timedelta(hours=1)).isoformat())
+    record_attempt(health_root, "scanner", "SUCCEEDED", started_at=NOW.isoformat(), now=NOW)
+    merge_runtime_health(data, now=NOW)
+    assert data["system_health"]["runtime_components"]["scanner"]["status"] == "UNREADABLE"

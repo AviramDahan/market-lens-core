@@ -95,3 +95,25 @@ def test_disk_inventory_retries_once_and_surfaces_second_timeout(monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         maintenance.cache_bytes()
     assert count == 4
+
+
+def test_oversize_does_not_starve_small_and_estimate_is_read_only(tmp_path, monkeypatch):
+    root = tmp_path / "decisions"
+    root.mkdir()
+    old = root / "market_lens_agent_20260901_100000.jsonl"
+    small = root / "market_lens_agent_20261001_100000.jsonl"
+    old.write_bytes(b"x" * 1024)
+    small.write_bytes(b"x" * 32)
+    for path in (old, small):
+        os.utime(path, (1790000000, 1790000000))
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    assert cold_decisions.choose(root, now=now, byte_limit=64) == [small]
+    future_work = tmp_path / "uncreated" / "archive"
+    disk = cold_decisions.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(cold_decisions.shutil, "disk_usage",
+                        lambda _: disk._replace(free=12 * 1024**3 + 128 * 1024**2))
+    estimate = cold_decisions.estimate(root, future_work, now=now, byte_limit=64)
+    assert estimate["eligible_files"] == 2 and estimate["selected_original_bytes"] == 32
+    assert estimate["oversized_files"] == 1 and estimate["maximum_batch_mib_by_headroom"] == 64
+    assert estimate["prepare_headroom_ok"] and not future_work.exists()
+    assert old.read_bytes() == b"x" * 1024 and small.read_bytes() == b"x" * 32

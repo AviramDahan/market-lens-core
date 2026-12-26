@@ -24,10 +24,8 @@ FORMATS = {
 MAX_BATCH = 512 * 1024**2
 
 
-def choose(directory, *, now, byte_limit=MAX_BATCH):
+def eligible_files(directory, *, now):
     cutoff = now.date() - timedelta(days=30)
-    paths = []
-    size = 0
     pattern, valid = FORMATS[directory.name]
     for path in sorted(directory.glob(pattern)):
         match = valid.fullmatch(path.name)
@@ -36,11 +34,39 @@ def choose(directory, *, now, byte_limit=MAX_BATCH):
         stat = path.stat()
         if datetime.fromtimestamp(stat.st_mtime, timezone.utc) > now - timedelta(days=7):
             continue
-        if size + stat.st_size > byte_limit:
-            break
+        cold.safe_file(directory, path)
+        yield path, stat.st_size
+
+
+def choose(directory, *, now, byte_limit=MAX_BATCH):
+    paths = []
+    size = 0
+    for path, file_size in eligible_files(directory, now=now):
+        if size + file_size > byte_limit:
+            continue  # oversized older files must not starve subsequent smaller ones
         paths.append(path)
-        size += stat.st_size
+        size += file_size
     return paths
+
+
+def estimate(directory, work_parent, *, now, byte_limit=MAX_BATCH):
+    """Inventory only: no payload reads, archive creation, upload or retirement."""
+    files = list(eligible_files(directory, now=now))
+    disk_path = work_parent
+    while not disk_path.exists() and disk_path != disk_path.parent:
+        disk_path = disk_path.parent
+    free = shutil.disk_usage(disk_path).free
+    reserve = 12 * 1024**3
+    selected = set(choose(directory, now=now, byte_limit=byte_limit))
+    return {"mode": "read_only_inventory_not_archive_verification",
+            "eligible_files": len(files), "eligible_original_bytes": sum(size for _, size in files),
+            "selected_files": len(selected),
+            "selected_original_bytes": sum(size for path, size in files if path in selected),
+            "oversized_files": sum(size > byte_limit for _, size in files),
+            "batch_limit_bytes": byte_limit, "free_bytes": free,
+            "required_free_bytes": reserve + 2 * byte_limit,
+            "prepare_headroom_ok": free >= reserve + 2 * byte_limit,
+            "maximum_batch_mib_by_headroom": min(MAX_BATCH, max(0, (free-reserve)//2)) // 1024**2}
 
 
 def raw_hash(stream):
@@ -158,7 +184,7 @@ def retire(directory, manifest, restored):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["prepare", "verify", "retire"])
+    parser.add_argument("action", choices=["estimate", "prepare", "verify", "retire"])
     parser.add_argument("batch", type=str)
     parser.add_argument("--kind", choices=FORMATS, default="decisions")
     parser.add_argument("--mib", type=int, default=512, choices=range(1, 513), metavar="1..512")
@@ -167,6 +193,10 @@ def main():
         parser.error("Invalid batch name")
     directory = ROOT / "agent_results" / args.kind
     parent = STATE / "maintenance" / ("decision-archive" if args.kind == "decisions" else "diagnostic-archive")
+    if args.action == "estimate":
+        print(json.dumps(estimate(directory, parent, now=datetime.now(timezone.utc),
+                                  byte_limit=args.mib * 1024**2), sort_keys=True))
+        return
     parent.mkdir(exist_ok=True, parents=True, mode=0o700)
     work = parent / args.batch
     store = GitHubArchive(env_value("MARKET_LENS_ARCHIVE_REPOSITORY"), env_value("MARKET_LENS_ARCHIVE_TOKEN"))

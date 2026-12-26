@@ -26,7 +26,7 @@ from app.agent_dashboard import compute_full_trade_performance as dashboard_comp
 from app.agent_dashboard import compute_realized_pnl as dashboard_compute_realized_pnl
 from app.agent_dashboard import compute_cash as dashboard_compute_cash
 from app.agent_dashboard import read_trade_analytics as dashboard_read_trade_analytics
-from app.agent_risk import build_agent_run_context, evaluate_agent_candidate
+from app.agent_risk import build_agent_run_context, build_candidate_snapshot, evaluate_agent_candidate
 from app.trading_clock import session_status
 from app.performance_summary import write_performance_summaries
 from app.policy_evidence import write_policy_manifest
@@ -1242,8 +1242,7 @@ def update_workbook(
     allocation_order = rank_results_for_allocation(results, open_positions)
 
     phase_started = time.monotonic()
-    for result in allocation_order:
-        snapshot_cache = {}
+    for result, snapshot_cache in allocation_snapshots(allocation_order, open_positions, run_context):
         def evaluate_selection(result):
             decision = decide(
                 result,
@@ -1875,6 +1874,39 @@ def decide(
         sector_map=sector_map,
         sector_health=sector_health,
     )
+
+
+def allocation_snapshots(results, open_positions, run_context):
+    """Only overlap provider reads for adjacent non-trade rows, never decisions."""
+    if not env_bool("MARKET_LENS_PAIR_NO_TRADE_SNAPSHOTS", False):
+        for result in results:
+            yield result, {}
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    def eligible(row):
+        return (str(row.setup_type).upper().replace(" ", "_") == "NO_TRADE"
+                and row.ticker.upper() not in {str(t).upper() for t in open_positions}
+                and not row.setup_candidates)
+
+    index = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        while index < len(results):
+            row = results[index]
+            index += 1
+            if (index == len(results) or not eligible(row) or not eligible(results[index])
+                    or row.ticker.upper() == results[index].ticker.upper()):
+                yield row, {}
+                continue
+            other = results[index]
+            index += 1
+            pair = (row, other)
+            pending = [pool.submit(build_candidate_snapshot, item.ticker.upper(),
+                                   item.current_price, run_context.config) for item in pair]
+            # Resolve both before yielding; no concurrent provider activity during evaluation.
+            snapshots = [future.result() for future in pending]
+            for item, snapshot in zip(pair, snapshots):
+                yield item, {item.ticker.upper(): snapshot}
 
 
 def rank_results_for_allocation(

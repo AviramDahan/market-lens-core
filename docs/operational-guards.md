@@ -24,3 +24,15 @@ No new portfolio writer, service restart, trading settings, or pruning policy.
 State and latest backup receipt: runtime-state/maintenance/operational-guards/
 last.json. Restore the verified receipt with the existing cold-backup helper
 to an isolated directory. Never extract on top of the live database.
+
+- Monitor readiness uses a recent completed host attempt and its saved
+  `monitor/latest_status.json` heartbeat. No portfolio event or trade receipt
+  is required to confirm a no-event evaluation. The check follows the
+  deployed host timer (NY weekdays 09:35–16:05, including holidays and early
+  closes; this does **not** mean the exchange is open). It allows 10 minutes
+  for new attempts including the bounded writer queue and the existing
+  50-minute service deadline for a running attempt. Failed, stale, invalid
+  and degraded attempts raise attention; an incident is not cleared merely
+  by RUNNING, HTTP 200, or the end of the timer window. Recovery needs a
+  fresh successful attempt and healthy heartbeat. Private alerts use the
+  existing opt-in destination and latch; no synthetic production alerts.

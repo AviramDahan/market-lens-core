@@ -69,3 +69,23 @@ def test_low_space_without_forecast_alerts_once(tmp_path, monkeypatch):
     for _ in range(2):
         ops.inspect_operations(state=tmp_path, now=now, alert=lambda _, kind: calls.append(kind) or "sent")
     assert calls.count("DISK_RESERVE_FORECAST") == 1
+
+
+def test_monitor_incident_latches_and_recovers_only_with_recent_success(tmp_path, monkeypatch):
+    from app.runtime_health import record_attempt
+    now = datetime(2026, 12, 7, 17, tzinfo=timezone.utc)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda _: usage._replace(free=20*ops.GIB))
+    events = []
+    alert = lambda _, event: events.append(event) or "sent"
+    assert ops.inspect_operations(state=tmp_path, now=now, alert=alert)["scheduled_monitor_ok"] is False
+    ops.inspect_operations(state=tmp_path, now=now, alert=alert)
+    record_attempt(tmp_path / "health", "monitor", "RUNNING", started_at=now.isoformat(), now=now)
+    assert ops.inspect_operations(state=tmp_path, now=now, alert=alert)["scheduled_monitor_ok"] is None
+    heartbeat = tmp_path / "monitor/latest_status.json"
+    heartbeat.parent.mkdir()
+    ops.cold.atomic_json(heartbeat, {"status": "MONITOR_OK", "timestamp": now.isoformat(),
+                                     "positions_failed": 0, "event_count": 0})
+    record_attempt(tmp_path / "health", "monitor", "SUCCEEDED", started_at=now.isoformat(), now=now)
+    assert ops.inspect_operations(state=tmp_path, now=now, alert=alert)["scheduled_monitor_ok"] is True
+    assert events.count("MONITOR_PERSISTENCE_STALE") == events.count("MONITOR_PERSISTENCE_RECOVERED") == 1
