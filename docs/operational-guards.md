@@ -24,3 +24,26 @@ No new portfolio writer, service restart, trading settings, or pruning policy.
 State and latest backup receipt: runtime-state/maintenance/operational-guards/
 last.json. Restore the verified receipt with the existing cold-backup helper
 to an isolated directory. Never extract on top of the live database.
+
+- Monitor readiness uses a recent completed host attempt and its saved
+  `monitor/latest_status.json` heartbeat. No portfolio event or trade receipt
+  is required to confirm a no-event evaluation. The check follows the
+  deployed host timer (NY weekdays 09:35–16:05, including holidays and early
+  closes; this does **not** mean the exchange is open). It allows 10 minutes
+  for new attempts including the bounded writer queue and the existing
+  50-minute service deadline for a running attempt. Failed, stale, invalid
+  and degraded attempts raise attention; an incident is not cleared merely
+  by RUNNING, HTTP 200, or the end of the timer window. Recovery needs a
+  fresh successful attempt and healthy heartbeat. Private alerts use the
+  existing opt-in destination and latch; no synthetic production alerts.
+
+The monitor wrapper binds its successful attempt to a SHA-256 of the exact
+worker heartbeat it observed under the writer lock, not a reread of an
+arbitrary later heartbeat. The heartbeat must be fresh at completion and
+during the schedule's health observation. Previous explicit and degraded
+failures remain pending during retries and after the timer window; a delayed
+maintenance check can acknowledge a bound, healthy completion with fresh
+heartbeat evidence newer than the recorded incident. Old unbound success
+envelopes cannot establish recovery; a new natural run supplies that evidence.
+The dashboard retains the scanner's own saved-run badge and shows monitor
+degradation/pending recovery independently.

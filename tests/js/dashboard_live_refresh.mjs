@@ -225,3 +225,19 @@ test('old pagination cannot append records into a newer historical view', async 
   await page;
   assert.equal(h.run('state.trades.some(row => row.ticker === "OBSOLETE")'), false);
 });
+
+
+test('monitor degraded and pending recovery warn independently of the scanner', () => {
+  const h = harness();
+  h.run('renderRuntimeHealth({runtime_components:{scanner:{status:"SUCCEEDED"},monitor:{status:"DEGRADED"}}},{run_status:"COMPLETE",run_id:"saved"})');
+  assert.equal(h.elements.get('runStatus').textContent, 'COMPLETE');
+  assert.equal(h.elements.get('runtimeHealthAlert').hidden, false);
+  assert.equal(h.elements.get('runtimeHealthAlert').textContent, 'MONITOR: DEGRADED');
+  h.run('renderRuntimeHealth({runtime_components:{scanner:{status:"SUCCEEDED"},monitor:{status:"RUNNING",recovery_pending:true}}},{run_status:"COMPLETE"})');
+  assert.match(h.elements.get('runtimeHealthAlert').textContent, /MONITOR: RUNNING.*recovery not yet confirmed/);
+  h.run('renderRuntimeHealth({runtime_components:{scanner:{status:"FAILED"},monitor:{status:"NOT_DUE",recovery_pending:true}}},{run_status:"COMPLETE"})');
+  assert.equal(h.elements.get('runStatus').textContent, 'SCANNER FAILED');
+  assert.match(h.elements.get('runtimeHealthAlert').textContent, /SCANNER: FAILED.*MONITOR: NOT DUE.*recovery not yet confirmed/);
+  h.run('renderRuntimeHealth({runtime_components:{scanner:{status:"SUCCEEDED"},monitor:{status:"SUCCEEDED",recovery_pending:false}}},{run_status:"COMPLETE"})');
+  assert.equal(h.elements.get('runtimeHealthAlert').hidden, true);
+});
