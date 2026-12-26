@@ -158,13 +158,16 @@ def build_smart_universe(
     limit: int = DEFAULT_LIMIT,
     max_per_sector: int = DEFAULT_MAX_PER_SECTOR,
 ) -> dict[str, Any]:
-    limit = max(5, min(300, int(limit)))
+    ranked_limit = max(5, min(500, int(limit)))
+    # Extra rotation names come only from scores we already computed. Keep
+    # the display selection, source workload and cache key bounded as before.
+    limit = min(300, ranked_limit)
     max_per_sector = max(1, min(20, int(max_per_sector)))
     cache_key = (analysis_period, limit, max_per_sector)
     cached = _SMART_CACHE.get(cache_key)
     now = time.monotonic()
     if cached and now - cached[0] < SMART_CACHE_TTL_SECONDS:
-        return cached[1]
+        return {**cached[1], "ranked": cached[1]["ranked"][:ranked_limit]}
 
     source_universe = base_universe()
     source_name = _LAST_SOURCE_NAME
@@ -228,14 +231,14 @@ def build_smart_universe(
         "companies": [candidate_to_company(item) for item in selected],
         # Keep the diversified display selection unchanged, but expose enough
         # ranked candidates for the Agent's same-day rotation pool.
-        "ranked": [candidate_to_company(item) for item in ranked[:limit]],
+        "ranked": [candidate_to_company(item) for item in ranked[:500 if limit == 300 else limit]],
         "sector_counts": sector_counts(selected),
         "sector_health": sector_health,
         "errors": errors,
         "generated_at": int(time.time()),
     }
     _SMART_CACHE[cache_key] = (now, payload)
-    return payload
+    return {**payload, "ranked": payload["ranked"][:ranked_limit]}
 
 
 def build_curated_universe_fallback(
