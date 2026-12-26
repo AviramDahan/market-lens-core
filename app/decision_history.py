@@ -35,8 +35,13 @@ class ResultStaticFiles(StaticFiles):
             return await super().get_response(path, scope)
         except HTTPException as exc:
             parts = Path(path).parts
-            if (exc.status_code != 404 or len(parts) != 2 or parts[0] != "decisions"
-                    or not parts[1].endswith(".jsonl") or parts[1] in {".", ".."}):
+            if exc.status_code != 404 or len(parts) != 2:
+                raise
+            if parts[0] == "decisions" and parts[1].endswith(".jsonl"):
+                media = "application/x-ndjson"
+            elif parts[0] == "diagnostics" and parts[1].startswith("diagnostics_") and parts[1].endswith(".json"):
+                media = "application/json"
+            else:
                 raise
             # Use Starlette's root containment checks for the compressed asset too.
             import anyio
@@ -44,4 +49,4 @@ class ResultStaticFiles(StaticFiles):
             if stat is None or not Path(packed).is_file():
                 raise
             return StreamingResponse(iter(()) if scope["method"] == "HEAD" else decoded_chunks(Path(packed)),
-                                     media_type="application/x-ndjson")
+                                     media_type=media)
