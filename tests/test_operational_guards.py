@@ -120,3 +120,56 @@ def test_maintenance_detects_last_minute_failure_and_late_out_of_session_recover
     assert alerts.count("MONITOR_PERSISTENCE_STALE") == alerts.count("MONITOR_PERSISTENCE_RECOVERED") == 1
     record = ops.read(tmp_path/"maintenance/operational-guards/last.json", {})
     assert "monitor_incident_since" not in record
+
+
+def test_monitor_observation_clock_follows_coherent_file_read(tmp_path, monkeypatch):
+    from app.runtime_health import record_attempt
+    start = datetime(2026, 12, 7, 17, 12, tzinfo=timezone.utc)
+    current = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(ops, "datetime", Clock)
+    monkeypatch.setattr(ops, "LIVE", tmp_path / "live")
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda _: usage._replace(free=20*ops.GIB))
+    read_inputs = ops.read_monitor_inputs
+    (tmp_path / "monitor").mkdir()
+    finished = start + timedelta(seconds=1)
+    observed = start + timedelta(seconds=2)
+
+    def complete_during_inspection(attempt_path, heartbeat_path):
+        nonlocal current
+        heartbeat = {"run_id": "monitor_concurrent", "status": "MONITOR_OK",
+                     "timestamp": finished.isoformat(), "positions_failed": 0, "event_count": 0}
+        ops.cold.atomic_json(heartbeat_path, heartbeat)
+        record_attempt(attempt_path.parent, "monitor", "SUCCEEDED", started_at=start.isoformat(),
+                       now=finished, monitor_heartbeat=heartbeat)
+        result = read_inputs(attempt_path, heartbeat_path)
+        current = observed
+        return result
+
+    monkeypatch.setattr(ops, "read_monitor_inputs", complete_during_inspection)
+    alerts = []
+    alert = lambda _, event: alerts.append(event) or "sent"
+    result = ops.inspect_operations(state=tmp_path, alert=alert)
+    assert result["scheduled_monitor_status"] == "SUCCEEDED"
+    assert result["scheduled_monitor_ok"] is True
+    assert "MONITOR_PERSISTENCE_STALE" not in alerts
+
+    # Actual future evidence is still invalid, even with an exact digest.
+    finished = observed + timedelta(seconds=1)
+    result = ops.inspect_operations(state=tmp_path, alert=alert)
+    assert result["scheduled_monitor_status"] == "UNREADABLE"
+    assert result["scheduled_monitor_ok"] is False
+    assert alerts.count("MONITOR_PERSISTENCE_STALE") == 1
+    record = ops.read(tmp_path / "maintenance/operational-guards/last.json", {})
+    assert record["monitor_incident_since"] == observed.isoformat()
+
+    # An explicitly supplied time remains authoritative for offline callers.
+    finished = start + timedelta(seconds=1)
+    result = ops.inspect_operations(state=tmp_path, now=start, alert=alert)
+    assert result["scheduled_monitor_status"] == "UNREADABLE"

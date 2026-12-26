@@ -113,7 +113,8 @@ def incident(record, key, healthy, failure, recovery=None, *, alert=send_runtime
 
 
 def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_alert):
-    now = now or datetime.now(timezone.utc)
+    fixed_now = now
+    now = fixed_now if fixed_now is not None else datetime.now(timezone.utc)
     directory = state / "maintenance" / "operational-guards"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = state / "web-data" / "setups.sqlite"
@@ -158,7 +159,10 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
              "SCAN_PERSISTENCE_RECOVERED", alert=alert)
     monitor_attempt, heartbeat = read_monitor_inputs(state / "health/monitor.json",
                                                       state / "monitor/latest_status.json")
-    monitor_status = monitor_runtime_status(monitor_attempt, heartbeat, now,
+    # The monitor may finish during the disk/scanner checks or coherent read.
+    # Compare its evidence to the observation time, not maintenance start.
+    monitor_observed_at = fixed_now if fixed_now is not None else datetime.now(timezone.utc)
+    monitor_status = monitor_runtime_status(monitor_attempt, heartbeat, monitor_observed_at,
                                             recovery_after=record.get("monitor_incident_since"))
     monitor_healthy = (True if monitor_status == "SUCCEEDED" else False if monitor_status in
                        {"FAILED", "STALE_RUNNING", "MISSED_SCHEDULE", "UNREADABLE", "DEGRADED",
@@ -166,7 +170,7 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
     record["scheduled_monitor_status"] = monitor_status
     record["scheduled_monitor_ok"] = monitor_healthy
     if monitor_healthy is False and strict_utc(record.get("monitor_incident_since")) is None:
-        record["monitor_incident_since"] = now.isoformat()
+        record["monitor_incident_since"] = monitor_observed_at.isoformat()
     incident(incidents, "monitor", monitor_healthy, "MONITOR_PERSISTENCE_STALE",
              "MONITOR_PERSISTENCE_RECOVERED", alert=alert)
     if monitor_healthy is True and not incidents.get("monitor"):
