@@ -133,6 +133,31 @@ def test_smart_universe_fetch_supplements_short_payload_from_curated_universe(mo
     assert tickers == ["AAA", "BBB", "CCC", "DDD", "EEE"]
 
 
+def test_agent_requests_extended_ranked_pool_through_api(monkeypatch, tmp_path):
+    from io import BytesIO
+    from urllib.parse import urlsplit
+    from fastapi.testclient import TestClient
+    from app import main
+
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, "build_smart_universe", lambda limit, **kw: {
+        "ranked": [{"ticker": f"T{i}"} for i in range(limit)]
+    })
+    monkeypatch.setenv("MARKET_LENS_AGENT_SUPPLEMENT_CURATED_UNIVERSE", "false")
+
+    def request(req, timeout):
+        url = urlsplit(req.full_url)
+        response = client.get(url.path + "?" + url.query)
+        response.raise_for_status()
+        return BytesIO(response.content)
+
+    monkeypatch.setattr(agent, "urlopen", request)
+    tickers = agent.fetch_smart_universe_tickers(make_settings(tmp_path), 500)
+    assert len(tickers) == 500
+    assert tickers[-1] == "T499"
+    assert client.get("/smart-universe?limit=501").status_code == 422
+
+
 def test_api_curated_fallback_is_visible_in_agent_log(monkeypatch, tmp_path, capsys) -> None:
     settings = make_settings(tmp_path)
     payload = {

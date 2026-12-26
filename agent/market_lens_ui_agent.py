@@ -695,7 +695,7 @@ def fetch_smart_universe_tickers(settings: Settings, limit: int) -> list[str]:
     params = urlencode(
         {
             "analysis_period": settings.analysis_period,
-            "limit": max(35, min(300, limit)),
+            "limit": max(35, min(500, limit)),
             "max_per_sector": int(os.getenv("MARKET_LENS_AGENT_MAX_PER_SECTOR", "10")),
         }
     )
@@ -737,7 +737,7 @@ def fetch_smart_universe_tickers(settings: Settings, limit: int) -> list[str]:
 
 
 def local_smart_universe_tickers(settings: Settings, limit: int) -> list[str]:
-    safe_limit = max(35, min(300, limit))
+    safe_limit = max(35, min(500, limit))
     if env_bool("MARKET_LENS_AGENT_LOCAL_SMART_FALLBACK", False):
         max_per_sector = int(os.getenv("MARKET_LENS_AGENT_MAX_PER_SECTOR", "10"))
         try:
