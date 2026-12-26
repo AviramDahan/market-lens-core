@@ -79,7 +79,17 @@ def scan_health(now, slots):
                for row in slots.values())
 
 
-def disk_forecast(samples, now, free):
+def operational_floor(db_bytes, tracker_bytes):
+    # Daily SQLite snapshots and staged portfolio checkpoints share the filesystem.
+    try:
+        reserve = int(float(env_value("MARKET_LENS_ARCHIVE_MIN_FREE_GIB") or 12) * GIB)
+    except (ValueError, OverflowError):
+        reserve = RESERVE
+    checkpoint = max(reserve, RESERVE) + 6 * tracker_bytes + 384 * 1024**2
+    return max(RESERVE + 3 * db_bytes, checkpoint)
+
+
+def disk_forecast(samples, now, free, floor=RESERVE):
     mature = [sample for sample in samples
               if now - datetime.fromisoformat(sample["at"]) >= timedelta(hours=24)]
     if not mature:
@@ -87,7 +97,7 @@ def disk_forecast(samples, now, free):
     first = mature[0]
     days = (now - datetime.fromisoformat(first["at"])).total_seconds() / 86400
     rate = (first["free"] - free) / days
-    return round(max(0, free - RESERVE) / rate, 2) if rate > 0 else None
+    return round(max(0, free - floor) / rate, 2) if rate > 0 else None
 
 
 def incident(record, key, healthy, failure, recovery=None, *, alert=send_runtime_alert):
@@ -125,10 +135,17 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
                 measured[name] = None
         samples.append({"at": now.isoformat(), "free": free, "bytes_by_area": measured})
     record["samples"] = samples
-    forecast = disk_forecast(samples, now, free)
-    record.update(free_bytes=free, days_to_reserve=forecast)
+    tracker = LIVE / "agent_tracker/market_lens_agent_portfolio_budget_100k.xlsx"
+    floor = operational_floor(db.stat().st_size if db.is_file() else 0,
+                              tracker.stat().st_size if tracker.is_file() else 0)
+    forecast = disk_forecast(samples, now, free, floor)
+    record.update(free_bytes=free, operational_floor_bytes=floor, days_to_reserve=forecast)
     has_history = any(now - datetime.fromisoformat(s["at"]) >= timedelta(hours=24) for s in samples)
     disk_healthy = (forecast is None or forecast > 7) if has_history else None
+    if free < floor + GIB:
+        disk_healthy = False
+    elif incidents.get("disk") and free < floor + 2 * GIB:
+        disk_healthy = None  # avoid rearming after a small transient disk recovery
     incident(incidents, "disk", disk_healthy, "DISK_RESERVE_FORECAST", alert=alert)
     # Run freshness independently of /health and independently of scanner processes.
     try:

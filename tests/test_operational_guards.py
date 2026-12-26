@@ -51,3 +51,21 @@ def test_disk_forecast():
     samples = [{"at": (now-timedelta(days=2)).isoformat(), "free": 17*ops.GIB}]
     assert ops.disk_forecast(samples, now, 15*ops.GIB) == 3
     assert ops.disk_forecast(samples, now, 18*ops.GIB) is None
+
+
+def test_forecast_uses_larger_working_budget(monkeypatch):
+    monkeypatch.setattr(ops, "env_value", lambda _: "12")
+    assert ops.operational_floor(ops.GIB // 2, 0) == 13.5 * ops.GIB
+    assert ops.operational_floor(0, ops.GIB // 8) == 13.125 * ops.GIB
+    monkeypatch.setattr(ops, "env_value", lambda _: "15")
+    assert ops.operational_floor(0, 0) == 15.375 * ops.GIB
+
+
+def test_low_space_without_forecast_alerts_once(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 7, 17, tzinfo=timezone.utc)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda _: usage._replace(free=13 * ops.GIB))
+    calls = []
+    for _ in range(2):
+        ops.inspect_operations(state=tmp_path, now=now, alert=lambda _, kind: calls.append(kind) or "sent")
+    assert calls.count("DISK_RESERVE_FORECAST") == 1
