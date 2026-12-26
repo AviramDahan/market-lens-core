@@ -264,7 +264,7 @@ def persist_notification_receipts() -> None:
         push_backup()
 
 
-def execute(kind: str) -> None:
+def execute(kind: str) -> dict | None:
     writer_phase("PREFLIGHT")
     require_live_preflight()
     before = set((REPO / "agent_results/runtime").glob("market_lens_agent_*.json"))
@@ -297,7 +297,7 @@ def execute(kind: str) -> None:
             if checkpoints is not None:
                 cancel_no_event_monitor(checkpoints, tracker_before)
             print("Monitor evaluated positions with no portfolio event; heartbeat kept local")
-            return
+            return heartbeat
         if heartbeat.get("event_count") and not (STATE / "outbox/monitor.json").is_file():
             raise RuntimeError("Monitor event has no notification outbox; delivery cannot be confirmed")
     worker(["python", "deploy/hetzner/postprocess.py"], timeout=180)
@@ -318,6 +318,7 @@ def execute(kind: str) -> None:
             }), encoding="utf-8")
             temporary.replace(receipt)
     print(f"{kind} completed and persisted")
+    return heartbeat if kind == "monitor" else None
 
 
 def coordination_record(path: Path, record: dict) -> None:
@@ -458,7 +459,7 @@ def execute_staged_scanner() -> None:
     print("scanner completed and persisted")
 
 
-def main() -> None:
+def main() -> dict | None:
     if fcntl is None:
         raise RuntimeError("The runtime writer requires Linux flock")
     parser = argparse.ArgumentParser()
@@ -468,7 +469,7 @@ def main() -> None:
         execute_staged_scanner()
     else:
         with writer_lock(priority=True):
-            execute("monitor")
+            return execute("monitor")
 
 
 def cli() -> int:
@@ -477,15 +478,16 @@ def cli() -> int:
     kind = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in {"scanner", "monitor"} else "scanner"
     started = datetime.now(timezone.utc).isoformat()
 
-    def observed(status: str, code: str = "") -> None:
+    def observed(status: str, code: str = "", heartbeat: dict | None = None) -> None:
         try:
-            record_attempt(STATE / "health", kind, status, started_at=started, failure_code=code)
+            record_attempt(STATE / "health", kind, status, started_at=started, failure_code=code,
+                           monitor_heartbeat=heartbeat if kind == "monitor" else None)
         except OSError:
             print("Runtime attempt status could not be persisted", file=sys.stderr)
 
     observed("RUNNING")
     try:
-        main()
+        heartbeat = main()
     except Exception as exc:
         event = ("TRADE_ALERT_DELIVERY_FAILED" if isinstance(exc, RuntimeDeliveryFailure)
                  else "SCANNER_SNAPSHOT_STALE" if isinstance(exc, ScannerSnapshotStale)
@@ -495,7 +497,7 @@ def cli() -> int:
         report_runtime_alert(kind, code)
         print(f"Market Lens runtime failed: {exc}", file=sys.stderr)
         return 1
-    observed("SUCCEEDED")
+    observed("SUCCEEDED", heartbeat=heartbeat)
     return 0
 
 

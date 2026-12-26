@@ -13,7 +13,7 @@ from .github_archive import GitHubArchive
 from .notify_ops import env_value, send_runtime_alert
 from .schedule import NY, scanner_slots
 from .sqlite_persistence import snapshot
-from app.runtime_health import monitor_runtime_status, read_status
+from app.runtime_health import monitor_runtime_status, read_monitor_inputs, strict_utc
 
 STATE = Path("/home/trader/market-lens-runtime-state")
 LIVE = Path("/home/trader/market-lens-runtime")
@@ -156,14 +156,21 @@ def inspect_operations(*, state=STATE, now=None, store=None, alert=send_runtime_
     record["scheduled_persistence_ok"] = health
     incident(incidents, "scan", health, "SCAN_PERSISTENCE_STALE",
              "SCAN_PERSISTENCE_RECOVERED", alert=alert)
-    monitor_status = monitor_runtime_status(read_status(state / "health/monitor.json"),
-                                            read_status(state / "monitor/latest_status.json"), now)
+    monitor_attempt, heartbeat = read_monitor_inputs(state / "health/monitor.json",
+                                                      state / "monitor/latest_status.json")
+    monitor_status = monitor_runtime_status(monitor_attempt, heartbeat, now,
+                                            recovery_after=record.get("monitor_incident_since"))
     monitor_healthy = (True if monitor_status == "SUCCEEDED" else False if monitor_status in
-                       {"FAILED", "STALE_RUNNING", "MISSED_SCHEDULE", "UNREADABLE", "DEGRADED"} else None)
+                       {"FAILED", "STALE_RUNNING", "MISSED_SCHEDULE", "UNREADABLE", "DEGRADED",
+                        "RECOVERY_PENDING"} else None)
     record["scheduled_monitor_status"] = monitor_status
     record["scheduled_monitor_ok"] = monitor_healthy
+    if monitor_healthy is False and strict_utc(record.get("monitor_incident_since")) is None:
+        record["monitor_incident_since"] = now.isoformat()
     incident(incidents, "monitor", monitor_healthy, "MONITOR_PERSISTENCE_STALE",
              "MONITOR_PERSISTENCE_RECOVERED", alert=alert)
+    if monitor_healthy is True and not incidents.get("monitor"):
+        record.pop("monitor_incident_since", None)
     cold.atomic_json(path, record)
     backup = record.get("setup_backup")
     local = now.astimezone(NY)

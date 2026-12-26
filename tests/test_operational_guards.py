@@ -84,8 +84,39 @@ def test_monitor_incident_latches_and_recovers_only_with_recent_success(tmp_path
     assert ops.inspect_operations(state=tmp_path, now=now, alert=alert)["scheduled_monitor_ok"] is None
     heartbeat = tmp_path / "monitor/latest_status.json"
     heartbeat.parent.mkdir()
-    ops.cold.atomic_json(heartbeat, {"status": "MONITOR_OK", "timestamp": now.isoformat(),
-                                     "positions_failed": 0, "event_count": 0})
-    record_attempt(tmp_path / "health", "monitor", "SUCCEEDED", started_at=now.isoformat(), now=now)
-    assert ops.inspect_operations(state=tmp_path, now=now, alert=alert)["scheduled_monitor_ok"] is True
+    done = now + timedelta(seconds=2)
+    evidence = {"status": "MONITOR_OK", "run_id": "monitor_fixture", "timestamp": done.isoformat(),
+                "positions_failed": 0, "event_count": 0}
+    ops.cold.atomic_json(heartbeat, evidence)
+    record_attempt(tmp_path / "health", "monitor", "SUCCEEDED", started_at=now.isoformat(), now=done,
+                   monitor_heartbeat=evidence)
+    assert ops.inspect_operations(state=tmp_path, now=done, alert=alert)["scheduled_monitor_ok"] is True
     assert events.count("MONITOR_PERSISTENCE_STALE") == events.count("MONITOR_PERSISTENCE_RECOVERED") == 1
+
+
+def test_maintenance_detects_last_minute_failure_and_late_out_of_session_recovery(tmp_path, monkeypatch):
+    from app.runtime_health import record_attempt
+    last_slot = datetime(2026, 12, 7, 21, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(ops, "LIVE", tmp_path / "live")
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda _: usage._replace(free=20*ops.GIB))
+    alerts = []
+    alert = lambda _, event: alerts.append(event) or "sent"
+    record_attempt(tmp_path/"health", "monitor", "FAILED", started_at=last_slot.isoformat(), now=last_slot)
+    late_tick = last_slot+timedelta(minutes=1)
+    result = ops.inspect_operations(state=tmp_path, now=late_tick, alert=alert)
+    assert result["scheduled_monitor_status"] == "FAILED" and result["incidents"]["monitor"]
+    retry = last_slot+timedelta(minutes=2)
+    record_attempt(tmp_path/"health", "monitor", "RUNNING", started_at=retry.isoformat(), now=retry)
+    assert ops.inspect_operations(state=tmp_path, now=retry, alert=alert)["scheduled_monitor_ok"] is False
+    heartbeat = {"run_id":"monitor_retry","status":"MONITOR_OK","timestamp":retry.isoformat(),
+                 "positions_failed":0,"event_count":0}
+    (tmp_path/"monitor").mkdir()
+    ops.cold.atomic_json(tmp_path/"monitor/latest_status.json", heartbeat)
+    record_attempt(tmp_path/"health", "monitor", "SUCCEEDED", started_at=retry.isoformat(),
+                   now=retry+timedelta(minutes=1), monitor_heartbeat=heartbeat)
+    result = ops.inspect_operations(state=tmp_path, now=last_slot+timedelta(minutes=25), alert=alert)
+    assert result["scheduled_monitor_ok"] is True and not result["incidents"]["monitor"]
+    assert alerts.count("MONITOR_PERSISTENCE_STALE") == alerts.count("MONITOR_PERSISTENCE_RECOVERED") == 1
+    record = ops.read(tmp_path/"maintenance/operational-guards/last.json", {})
+    assert "monitor_incident_since" not in record

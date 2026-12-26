@@ -2079,8 +2079,16 @@ function renderRuntimeHealth(health, latestRun = {}) {
     meta.textContent = `Saved scan: ${latestRun.run_id || "unknown"}`;
   }
   if (alert) {
-    const messages = Object.entries(components).filter(([, item]) => failed.has(item.status))
-      .map(([name, item]) => `${name.toUpperCase()}: ${item.status.replaceAll("_", " ")}${item.failure_code ? ` (${item.failure_code.replaceAll("_", " ")})` : ""}`);
+    const messages = Object.entries(components).filter(([name, item]) =>
+      item && (failed.has(item.status) || (name === "monitor" &&
+        (item.status === "DEGRADED" || item.status === "RECOVERY_PENDING" || item.recovery_pending === true))))
+      .map(([name, item]) => {
+        const status = String(item.status || "UNKNOWN").replaceAll("_", " ");
+        const pending = name === "monitor" && (item.recovery_pending === true || item.status === "RECOVERY_PENDING");
+        const code = typeof item.failure_code === "string" && item.failure_code
+          ? ` (${item.failure_code.replaceAll("_", " ")})` : "";
+        return `${name.toUpperCase()}: ${status}${code}${pending ? " — recovery not yet confirmed" : ""}`;
+      });
     alert.hidden = messages.length === 0;
     alert.textContent = messages.join(" · ");
   }
