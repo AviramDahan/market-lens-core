@@ -15,6 +15,8 @@ from test_cold_backups import Store
 
 
 def test_retire_keeps_original_url_and_history(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.agent_dashboard.sector_map", lambda: {"SPY": "Index"})
+    monkeypatch.setattr("app.agent_dashboard.company_name_for", lambda ticker: ticker)
     directory = tmp_path / "decisions"
     directory.mkdir()
     filename = "market_lens_agent_20261001_100000.jsonl"
@@ -43,6 +45,41 @@ def test_retire_keeps_original_url_and_history(tmp_path, monkeypatch):
     assert client.get(url.replace(filename, "missing.jsonl")).status_code == 404
     path = resolve_record_file(filename, directory, ".jsonl")
     assert read_decision_setup_rows(path)[0]["ticker"] == "SPY"
+
+
+def test_diagnostic_roundtrip_with_changed_source_and_type_guard(tmp_path, monkeypatch):
+    directory = tmp_path / "diagnostics"
+    directory.mkdir()
+    original = directory / "diagnostics_20261001_100000.json"
+    data = b'{"decision_diagnostics":{"count":3}}'
+    for item in (original, directory / "diagnostics_20261209_100000.json",
+                 directory / "diagnostics_monitor_20261001_100000.json"):
+        item.write_bytes(data)
+        os.utime(item, (1790000000, 1790000000))
+    work = tmp_path / "work"
+    disk = cold_decisions.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(cold_decisions.shutil, "disk_usage", lambda _: disk._replace(free=18 * 1024**3))
+    store = Store()
+    assert cold_decisions.prepare(directory, work, store, now=datetime(2026, 12, 10, tzinfo=timezone.utc))["files"] == 1
+    manifest, restored = cold_decisions.verify_restore(work, store, "diagnostics")
+    with pytest.raises(ValueError, match="Unexpected result type"):
+        cold_decisions.retire(tmp_path / "decisions", manifest, restored)
+    original.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="changed"):
+        cold_decisions.retire(directory, manifest, restored)
+    assert original.read_bytes() == b"{}"
+    original.write_bytes(data)
+    assert cold_decisions.retire(directory, manifest, restored) == len(data)
+    app = FastAPI()
+    app.mount("/agent-results", ResultStaticFiles(directory=tmp_path))
+    client = TestClient(app)
+    url = "/agent-results/diagnostics/" + original.name
+    assert not original.exists()
+    assert client.head(url).headers["content-type"] == "application/json"
+    assert client.get(url).content == data
+    assert cold_decisions.retire(directory, manifest, restored) == 0
+    original.write_bytes(b"{}")
+    assert client.get(url).content == b"{}"
 
 
 def test_disk_inventory_retries_once_and_surfaces_second_timeout(monkeypatch):

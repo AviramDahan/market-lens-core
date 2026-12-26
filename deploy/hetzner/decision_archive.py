@@ -1,4 +1,4 @@
-"""Prepare a private cold backup, then retire only independently restored decisions."""
+"""Retire only independently restored decisions or scan diagnostics."""
 import argparse
 from datetime import datetime, timedelta, timezone
 import gzip
@@ -17,8 +17,10 @@ from .notify_ops import env_value
 
 ROOT = Path("/home/trader/market-lens-runtime")
 STATE = Path("/home/trader/market-lens-runtime-state")
-PREFIX = "agent_results/decisions/"
-NAME = re.compile(r"market_lens_agent_(\d{8})_\d{6}\.jsonl")
+FORMATS = {
+    "decisions": ("market_lens_agent_*.jsonl", re.compile(r"market_lens_agent_(\d{8})_\d{6}\.jsonl")),
+    "diagnostics": ("diagnostics_*.json", re.compile(r"diagnostics_(\d{8})_\d{6}\.json")),
+}
 MAX_BATCH = 512 * 1024**2
 
 
@@ -26,8 +28,9 @@ def choose(directory, *, now, byte_limit=MAX_BATCH):
     cutoff = now.date() - timedelta(days=30)
     paths = []
     size = 0
-    for path in sorted(directory.glob("market_lens_agent_*.jsonl")):
-        match = NAME.fullmatch(path.name)
+    pattern, valid = FORMATS[directory.name]
+    for path in sorted(directory.glob(pattern)):
+        match = valid.fullmatch(path.name)
         if not match or match[1] >= cutoff.strftime("%Y%m%d") or path.is_symlink() or not path.is_file():
             continue
         stat = path.stat()
@@ -56,6 +59,7 @@ def prepare(directory, work, store, *, now, byte_limit=MAX_BATCH):
     work.mkdir(mode=0o700)
     manifest = {}
     bundle = work / "decision-history.tar"
+    prefix = f"agent_results/{directory.name}/"
     with tarfile.open(bundle, "x") as archive:
         for source in paths:
             cold.safe_file(directory, source)
@@ -75,15 +79,17 @@ def prepare(directory, work, store, *, now, byte_limit=MAX_BATCH):
                 if cold.signature(source) != frozen or cold.sha256(source) != digest:
                     raise ValueError("Source changed while preparing archive")
                 manifest[source.name] = {"sha256": digest, "bytes": frozen[0], "gzip_sha256": cold.sha256(packed)}
-                archive.add(packed, arcname=PREFIX + packed.name, recursive=False)
+                archive.add(packed, arcname=prefix + packed.name, recursive=False)
         cold.atomic_json(work / "manifest.json", manifest)
-        archive.add(work / "manifest.json", arcname=PREFIX + "manifest.json", recursive=False)
+        archive.add(work / "manifest.json", arcname=prefix + "manifest.json", recursive=False)
     receipt = cold.offload_file(work, bundle, store, now=now)
     return {"files": len(manifest), "bytes": sum(row["bytes"] for row in manifest.values()),
             "release_tag": receipt["release_tag"]}
 
 
-def verify_restore(work, store):
+def verify_restore(work, store, kind="decisions"):
+    _, valid = FORMATS[kind]
+    prefix = f"agent_results/{kind}/"
     manifest = json.loads((work / "manifest.json").read_text())
     receipt = json.loads((work / "decision-history.tar.archive.json").read_text())
     restored = work / "restored.tar"
@@ -92,12 +98,12 @@ def verify_restore(work, store):
     if cold.sha256(restored) != receipt["sha256"]:
         raise ValueError("Restored archive differs from the private receipt")
     with tarfile.open(restored, "r:") as archive:
-        if json.load(archive.extractfile(PREFIX + "manifest.json")) != manifest:
+        if json.load(archive.extractfile(prefix + "manifest.json")) != manifest:
             raise ValueError("Restored manifest differs")
         for name, row in manifest.items():
-            if not NAME.fullmatch(name):
-                raise ValueError("Invalid decision file")
-            entry = PREFIX + name + ".gz"
+            if not valid.fullmatch(name):
+                raise ValueError("Invalid result file")
+            entry = prefix + name + ".gz"
             with archive.extractfile(entry) as packed:
                 if raw_hash(packed) != row["gzip_sha256"]:
                     raise ValueError("Compressed decision changed")
@@ -108,6 +114,9 @@ def verify_restore(work, store):
 
 
 def retire(directory, manifest, restored):
+    _, valid = FORMATS[directory.name]
+    if not manifest or not all(valid.fullmatch(name) for name in manifest):
+        raise ValueError("Unexpected result type")
     # Install and verify every readable sidecar before retiring any originals.
     with tarfile.open(restored, "r:") as archive:
         for name, row in manifest.items():
@@ -122,7 +131,7 @@ def retire(directory, manifest, restored):
                 temp = Path(temporary)
                 try:
                     with os.fdopen(descriptor, "wb") as output:
-                        with archive.extractfile(PREFIX + packed.name) as stream:
+                        with archive.extractfile(f"agent_results/{directory.name}/{packed.name}") as stream:
                             shutil.copyfileobj(stream, output)
                         output.flush()
                         os.fsync(output.fileno())
@@ -151,19 +160,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["prepare", "verify", "retire"])
     parser.add_argument("batch", type=str)
+    parser.add_argument("--kind", choices=FORMATS, default="decisions")
     parser.add_argument("--mib", type=int, default=512, choices=range(1, 513), metavar="1..512")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,50}", args.batch):
         parser.error("Invalid batch name")
-    directory = ROOT / "agent_results/decisions"
-    parent = STATE / "maintenance/decision-archive"
+    directory = ROOT / "agent_results" / args.kind
+    parent = STATE / "maintenance" / ("decision-archive" if args.kind == "decisions" else "diagnostic-archive")
     parent.mkdir(exist_ok=True, parents=True, mode=0o700)
     work = parent / args.batch
     store = GitHubArchive(env_value("MARKET_LENS_ARCHIVE_REPOSITORY"), env_value("MARKET_LENS_ARCHIVE_TOKEN"))
     if args.action == "prepare":
         print(prepare(directory, work, store, now=datetime.now(timezone.utc), byte_limit=args.mib * 1024**2))
         return
-    manifest, restored = verify_restore(work, store)
+    manifest, restored = verify_restore(work, store, args.kind)
     if args.action == "verify":
         print({"restored_verified": len(manifest)})
         return
