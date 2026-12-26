@@ -492,7 +492,7 @@ def cli() -> int:
                  else "RUN_FAILED")
         code = "CHECKPOINT_HEADROOM_INSUFFICIENT" if str(exc).startswith("Insufficient checkpoint headroom") else event
         observed("FAILED", code)
-        report_runtime_alert(kind, event)
+        report_runtime_alert(kind, code)
         print(f"Market Lens runtime failed: {exc}", file=sys.stderr)
         return 1
     observed("SUCCEEDED")

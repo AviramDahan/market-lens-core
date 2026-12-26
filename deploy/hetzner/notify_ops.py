@@ -21,12 +21,14 @@ HOST_ENV = Path("/home/trader/.config/market-lens/host.env")
 DEFAULT_ENV = REPO / "deploy/hetzner/runtime.defaults.env"
 ALLOWED_COMPONENTS = {"scanner", "monitor", "maintenance"}
 ALLOWED_EVENTS = {"RUN_FAILED", "MONITOR_DEGRADED", "TRADE_ALERT_DELIVERY_FAILED", "DISK_LOW",
+                  "CHECKPOINT_HEADROOM_INSUFFICIENT",
                   "MAINTENANCE_FAILED", "MAINTENANCE_INEFFECTIVE",
                   "SQLITE_BACKUP_STALE", "DISK_RESERVE_FORECAST", "SCAN_PERSISTENCE_STALE", "SCAN_PERSISTENCE_RECOVERED"}
 
 HEALTH_DETAILS = {
     "SQLITE_BACKUP_STALE": "No recent verified private backup of the setup database. Check the host maintenance journal.",
-    "DISK_RESERVE_FORECAST": "Current disk consumption can reach the execution reserve within seven days. Check disk growth in host maintenance.",
+    "DISK_RESERVE_FORECAST": "Under 1 GiB above the required working space or less than seven days projected. Check storage before the next checkpoint.",
+    "CHECKPOINT_HEADROOM_INSUFFICIENT": "Insufficient working space for a safe checkpoint. Verify storage and the last persisted run before resuming.",
     "SCAN_PERSISTENCE_STALE": "An expected scan has not completed and persisted within its grace period. Check the scanner journal.",
     "SCAN_PERSISTENCE_RECOVERED": "A scheduled scan completed and persisted after the scan incident.",
 }
