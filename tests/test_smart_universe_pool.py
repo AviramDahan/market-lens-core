@@ -1,6 +1,32 @@
 from app import smart_universe as universe
 
 
+def test_rotation_reuses_same_scores_and_display_without_expanding_provider_calls(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    source = {f"T{i}": "Technology" for i in range(510)}
+    monkeypatch.setattr(universe, "_SMART_CACHE", {})
+    monkeypatch.setattr(universe, "base_universe", lambda: source)
+    monkeypatch.setattr(universe, "build_sector_health", lambda _: {})
+    monkeypatch.setattr(universe, "fetch_benchmark_frames", lambda _: {})
+    monkeypatch.setattr(universe, "candidate_pool",
+                        lambda items, _, requested: calls.append(requested) or items)
+    monkeypatch.setattr(universe, "score_ticker",
+                        lambda ticker, *_: SimpleNamespace(ticker=ticker, score=int(ticker[1:]), sector="Technology"))
+    monkeypatch.setattr(universe, "diversify", lambda ranked, limit, max_per_sector: ranked[:max_per_sector])
+    monkeypatch.setattr(universe, "candidate_to_company", lambda x: {"ticker": x.ticker})
+    first = universe.build_smart_universe(limit=300)
+    expanded = universe.build_smart_universe(limit=500)
+    medium = universe.build_smart_universe(limit=350)
+    assert calls == [300]
+    assert len(expanded["ranked"]) == 500
+    assert first["ranked"] == expanded["ranked"][:300]
+    assert medium["ranked"] == expanded["ranked"][:350]
+    assert first["tickers"] == expanded["tickers"]
+    assert first["sector_counts"] == expanded["sector_counts"]
+
+
 def test_larger_request_widens_source_pool_without_admitting_weak_sector(monkeypatch):
     monkeypatch.setattr(universe, "curated_universe", lambda: {})
     source = {
